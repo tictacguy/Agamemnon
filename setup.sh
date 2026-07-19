@@ -149,7 +149,20 @@ if [ -z "$SRC" ]; then
 fi
 [ -f "$SRC/config.json" ] || die "no config.json in '$SRC'"
 MODEL="$SRC"
-ui ok "serving directly from the native checkpoint (no conversion): $MODEL"
+ui ok "found native checkpoint (BF16, no conversion needed): $MODEL"
+
+# Offer hardware-driven quantization: on hosts where the model dwarfs RAM,
+# int4 experts stream ~4x faster. One-time, ~500 GB output.
+QDIR="$ROOT/models/inkling-int4"
+if [ -f "$QDIR/quant.json" ]; then
+  MODEL="$QDIR"; ui ok "using existing int4 model: $MODEL"
+elif [ "$RAM_GB" -lt 1100 ]; then
+  ui panel "Throughput" "Your ${RAM_GB} GB RAM is far smaller than Inkling (~2 TB). Quantizing experts to int4 makes them ~4x smaller -> ~4x less disk I/O per token. One-time (~500 GB output)."
+  if [ "$(ask 'Quantize experts to int4 now? (y/n)' y)" = "y" ]; then
+    "$PY" tools/quantize.py --src "$MODEL" --out "$QDIR" --dtype auto
+    MODEL="$QDIR"; ui ok "serving quantized int4 model: $MODEL"
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 ui step "6/6" "Ready"

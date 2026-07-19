@@ -39,9 +39,18 @@ class SafeTensors {
   bool ok() const { return !tensors_.empty(); }
   const std::string& error() const { return error_; }
   size_t tensor_count() const { return tensors_.size(); }
+  size_t total_bytes() const {  // sum of all mapped shard sizes
+    size_t s = 0; for (auto& m : shards_) s += m->size(); return s;
+  }
 
   bool has(const std::string& name) const { return tensors_.count(name) > 0; }
   const View* find(const std::string& name) const;
+
+  // Expert quantization (from an optional quant.json in the model dir). When set,
+  // the fused expert tensors are packed int4/int8 with sibling ".scale"/".zero"
+  // tensors; ExpertManager slices data + scales together. Unknown => bf16.
+  DType expert_quant_dtype() const { return eq_dtype_; }
+  int expert_group_size() const { return eq_group_; }
 
   // Build a WeightRef for a 2-D tensor [rows, cols].
   WeightRef weight(const std::string& name) const;
@@ -66,6 +75,8 @@ class SafeTensors {
   std::vector<std::unique_ptr<MmapFile>> shards_;
   std::map<std::string, View> tensors_;
   std::string error_;
+  DType eq_dtype_ = DType::Unknown;
+  int eq_group_ = 0;
 };
 
 }  // namespace aga

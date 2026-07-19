@@ -33,10 +33,11 @@ ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size
       if (v > 0) max_resident = static_cast<size_t>(v);
     }
   }
+  const DType wdt = st->expert_quant_dtype() == DType::Unknown ? cfg.weight_dtype
+                                                               : st->expert_quant_dtype();
   if (max_resident == 0) {
     // Bytes per expert (w13 gate+up + w2 down), then ~60% of RAM as the budget.
-    const size_t per = dtype_storage_bytes(cfg.weight_dtype,
-                                           static_cast<size_t>(3) * inter_ * hidden_);
+    const size_t per = dtype_storage_bytes(wdt, static_cast<size_t>(3) * inter_ * hidden_);
     const size_t budget = static_cast<size_t>(host_ram_bytes() * 0.60);
     max_resident = std::max<size_t>(cfg.n_active_experts * 4, per ? budget / per : 1024);
   }
@@ -67,24 +68,49 @@ ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
   const SafeTensors::View* w13 = st_->find(w13_name(layer));
   const SafeTensors::View* w2 = st_->find(w2_name(layer));
   if (!w13 || !w2) return h;
-  const DType dt = w13->dtype;
-  const int bits = dtype_bits(dt);
-  const int64_t gate_up_elems = 2 * inter_ * hidden_;
-  const int64_t down_elems = hidden_ * inter_;
-  const uint8_t* w13_base = w13->data + (gate_up_elems * e * bits) / 8;
-  const uint8_t* w2_base = w2->data + (down_elems * e * bits) / 8;
 
-  h.gate.data = w13_base;
-  h.gate.dtype = dt; h.gate.rows = inter_; h.gate.cols = hidden_;
-  h.up.data = w13_base + (inter_ * hidden_ * bits) / 8;
-  h.up.dtype = dt; h.up.rows = inter_; h.up.cols = hidden_;
-  h.down.data = w2_base;
-  h.down.dtype = w2->dtype; h.down.rows = hidden_; h.down.cols = inter_;
+  const DType qt = st_->expert_quant_dtype();
+  if (qt == DType::Unknown) {  // bf16 (native) path
+    const DType dt = w13->dtype;
+    const int bits = dtype_bits(dt);
+    const uint8_t* w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
+    const uint8_t* w2b = w2->data + (hidden_ * inter_ * e * bits) / 8;
+    h.gate = {w13b, nullptr, nullptr, inter_, hidden_, 0, dt};
+    h.up = {w13b + (inter_ * hidden_ * bits) / 8, nullptr, nullptr, inter_, hidden_, 0, dt};
+    h.down = {w2b, nullptr, nullptr, hidden_, inter_, 0, w2->dtype};
+    return h;
+  }
+
+  // Quantized (int4/int8) path: slice packed data + per-expert scales/zeros.
+  const int gs = st_->expert_group_size();
+  const int bits = dtype_bits(qt);
+  const bool grouped = (qt == DType::I4 || qt == DType::NF4);
+  const SafeTensors::View* w13s = st_->find(w13_name(layer) + ".scale");
+  const SafeTensors::View* w2s = st_->find(w2_name(layer) + ".scale");
+  const SafeTensors::View* w13z = st_->find(w13_name(layer) + ".zero");
+  const SafeTensors::View* w2z = st_->find(w2_name(layer) + ".zero");
+  if (!w13s || !w2s) return h;
+
+  const int64_t ng13 = grouped ? (hidden_ + gs - 1) / gs : 1;  // groups along hidden
+  const int64_t ng2 = grouped ? (inter_ + gs - 1) / gs : 1;    // groups along inter
+  const uint8_t* w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
+  const uint8_t* w2b = w2->data + (hidden_ * inter_ * e * bits) / 8;
+  const float* w13sc = reinterpret_cast<const float*>(w13s->data) + e * 2 * inter_ * ng13;
+  const float* w2sc = reinterpret_cast<const float*>(w2s->data) + e * hidden_ * ng2;
+  const float* w13ze = w13z ? reinterpret_cast<const float*>(w13z->data) + e * 2 * inter_ * ng13 : nullptr;
+  const float* w2ze = w2z ? reinterpret_cast<const float*>(w2z->data) + e * hidden_ * ng2 : nullptr;
+  const int g = grouped ? gs : 0;
+
+  h.gate = {w13b, w13sc, w13ze, inter_, hidden_, g, qt};
+  h.up = {w13b + (inter_ * hidden_ * bits) / 8, w13sc + inter_ * ng13,
+          w13ze ? w13ze + inter_ * ng13 : nullptr, inter_, hidden_, g, qt};
+  h.down = {w2b, w2sc, w2ze, hidden_, inter_, g, qt};
   return h;
 }
 
 void ExpertManager::advise(int64_t layer, int64_t e, bool willneed) const {
-  const int bits = dtype_bits(cfg_.weight_dtype);
+  DType qt = st_->expert_quant_dtype();
+  const int bits = dtype_bits(qt == DType::Unknown ? cfg_.weight_dtype : qt);
   const int64_t w13_elems = 2 * inter_ * hidden_;
   const int64_t w2_elems = hidden_ * inter_;
   st_->advise_range(w13_name(layer), (w13_elems * e * bits) / 8, (w13_elems * bits) / 8, willneed);

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 
 #include "aga/json.hpp"
 #include "aga/log.hpp"
@@ -46,6 +48,20 @@ bool SafeTensors::open_dir(const std::string& dir) {
     if (!map->open(files[i])) { error_ = map->error(); return false; }
     shards_.push_back(std::move(map));
     if (!index_shard(shard)) return false;
+  }
+  // Optional quantization manifest (produced by tools/quantize.py).
+  {
+    std::ifstream qf(dir + "/quant.json");
+    if (qf) {
+      std::ostringstream ss; ss << qf.rdbuf();
+      Json q; std::string err;
+      if (Json::try_parse(ss.str(), q, err)) {
+        eq_dtype_ = dtype_from_string(q.get_string("expert_qtype", "unknown"));
+        eq_group_ = static_cast<int>(q.get_int("group_size", 0));
+        AGA_INFO("safetensors: experts quantized to %s (group_size=%d)",
+                 dtype_to_string(eq_dtype_), eq_group_);
+      }
+    }
   }
   AGA_INFO("safetensors: indexed %zu tensors across %zu shards in %s",
            tensors_.size(), shards_.size(), dir.c_str());

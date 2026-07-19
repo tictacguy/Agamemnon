@@ -110,23 +110,32 @@ def cmd_panel(title, body):
 
 
 def cmd_done(out_dir, port):
-    # Plain (box-free) lines so copy-paste never grabs border characters.
-    serve = f"nohup ./build/aga-serve --model {out_dir} --port {port} --device cpu > aga.log 2>&1 &"
-    query = (f"curl -s http://localhost:{port}/v1/chat/completions "
-             f"-H 'Content-Type: application/json' "
-             f"-d '{{\"model\":\"inkling\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'")
-    oneshot = f"./build/aga-run --model {out_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"
+    # Copy-friendly: every command is flush-left on its own line (no indent, no
+    # box border), each preceded by a '#' comment — triple-click grabs exactly
+    # the command.
+    blocks = [
+        ("start the server in the background",
+         f"nohup ./build/aga-serve --model {out_dir} --port {port} > aga.log 2>&1 &"),
+        ("query it",
+         f"curl -s http://localhost:{port}/v1/chat/completions "
+         f"-H 'Content-Type: application/json' "
+         f"-d '{{\"model\":\"inkling\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'"),
+        ("watch progress (tokens/sec)", "tail -f aga.log"),
+        ("stop the server", "pkill -f aga-serve"),
+        ("or a one-shot generation",
+         f"./build/aga-run --model {out_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"),
+    ]
     if _HAVE_RICH:
         console.print()
         console.print(Rule(Text(" agamemnon is ready ", style="bold green"), style="green", align="left"))
-        console.print("[bold]start the server in the background:[/bold]")
-        console.print("  " + serve, highlight=False, soft_wrap=True)
-        console.print("[bold]query it:[/bold]")
-        console.print("  " + query, highlight=False, soft_wrap=True)
-        console.print("[bold]or a one-shot generation:[/bold]")
-        console.print("  " + oneshot, highlight=False, soft_wrap=True)
+        for comment, cmd in blocks:
+            console.print(f"[dim]# {comment}[/dim]")
+            console.print(cmd, highlight=False, soft_wrap=True, markup=False, crop=False)
+            console.print()
     else:
-        print("\nagamemnon is ready.\n  " + serve + "\n  " + query + "\n  " + oneshot)
+        print("\nagamemnon is ready.\n")
+        for comment, cmd in blocks:
+            print(f"# {comment}\n{cmd}\n")
 
 
 def main():

@@ -5,8 +5,10 @@
 #include <cstdio>
 #include <stdexcept>
 
+#include "aga/device.hpp"
 #include "aga/log.hpp"
 #include "aga/ops.hpp"
+#include "aga/resource_plan.hpp"
 #include "aga/threadpool.hpp"
 
 namespace aga {
@@ -143,7 +145,11 @@ std::unique_ptr<Model> Model::load(const std::string& model_dir) {
   if (!m->st_.has(m->lm_head_name_)) { m->lm_head_name_ = m->embed_name_; m->tied_lm_head_ = true; }
 
   m->experts_ = std::make_unique<ExpertManager>(&m->st_, cfg);
-  AGA_INFO("model ready; experts streamed from native safetensors");
+
+  // Adapt to the host and tell the user the plan (cache sizing, I/O vs compute,
+  // whether int4 would help).
+  ResourcePlan plan = plan_resources(cfg, detect_topology(), m->st_.total_bytes());
+  for (const std::string& line : plan.report()) AGA_INFO("%s", line.c_str());
   return m;
 }
 

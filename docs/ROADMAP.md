@@ -48,6 +48,19 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
 - [ ] Overlap: compute stream + weight-copy stream + NVMe prefetch thread
 - [ ] Keep embed/lm_head quantized in VRAM to fit tighter GPUs
 
+## Throughput (done)
+
+- [x] **Hardware-aware resource plan** at startup: RAM/cores/VRAM, per-token
+      expert bytes, page-cache coverage, I/O-vs-compute verdict, and an int4
+      recommendation when the model dwarfs RAM.
+- [x] **Streaming int4/int8 quantizer** (`tools/quantize.py`, numpy-only): quantizes
+      only the experts (per-expert streaming), drops vision/audio/MTP, writes a
+      native checkpoint + `quant.json`. `--dtype auto` picks int4/int8 from RAM.
+- [x] **Quantized expert streaming**: ExpertManager slices packed int4/int8
+      experts + per-group/row scales directly from the fused tensors (~4x less
+      I/O, ~4x more experts resident). Verified: int8 0.4% / int4 5.4% recon error.
+- [x] Skip the lm_head projection during prefill; per-token progress logging.
+
 ## V3 — Expert paging & throughput
 
 - [ ] VRAM expert cache with its own LRU (distinct from the RAM tier)
