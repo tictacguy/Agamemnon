@@ -7,6 +7,7 @@
 // (willneed/dontneed) and optional mlock pinning on top.
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace aga {

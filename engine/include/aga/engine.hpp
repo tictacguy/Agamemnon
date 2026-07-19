@@ -5,6 +5,7 @@
 // identical. Each engine owns one decoding sequence's state (KV cache + pos);
 // the server serializes requests, so a single active sequence is enough today.
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 

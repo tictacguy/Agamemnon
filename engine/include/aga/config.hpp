@@ -5,6 +5,7 @@
 // described by the same fields, so adding a model is a data change, not a code
 // change.
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 

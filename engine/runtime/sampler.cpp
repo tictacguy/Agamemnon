@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "aga/sampler.hpp"
 
 #include <algorithm>

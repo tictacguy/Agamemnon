@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "aga/generate.hpp"
 
 #include <algorithm>

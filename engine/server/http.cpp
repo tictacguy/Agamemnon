@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "http.hpp"
 
 #include <arpa/inet.h>

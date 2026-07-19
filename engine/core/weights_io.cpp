@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "aga/weights_io.hpp"
 
 #include <cstring>

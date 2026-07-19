@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <list>
 #include <memory>
@@ -216,7 +217,7 @@ struct DHalf {
   size_t bytes() const { return (size_t)rows * cols * sizeof(__half); }
 };
 
-static int grid(int n, int block) { return (n + block - 1) / block; }
+static int grid(long long n, int block) { return static_cast<int>((n + block - 1) / block); }
 
 static size_t scales_count(const WeightRef& w) {
   if (w.dtype == DType::I8) return w.rows;

@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "aga/distributed.hpp"
 
 #include "aga/log.hpp"

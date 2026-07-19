@@ -1,3 +1,5 @@
+#include <cstdint>
+#include <memory>
 #include "aga/expert_manager.hpp"
 
 #include <algorithm>

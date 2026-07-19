@@ -4,6 +4,7 @@
 // mutable state (KV cache, position, scratch) lives in SequenceState so many
 // sequences can be decoded concurrently against one Model.
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>

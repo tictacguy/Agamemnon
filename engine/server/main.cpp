@@ -5,6 +5,7 @@
 //   GET  /v1/models
 //   POST /v1/chat/completions   (stream + non-stream)
 //   POST /v1/completions        (legacy text completion)
+#include <cstdint>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>

@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "aga/log.hpp"
 
 #include <cstdarg>

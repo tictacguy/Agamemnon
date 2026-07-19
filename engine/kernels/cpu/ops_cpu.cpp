@@ -3,6 +3,7 @@
 // Correctness-first, but row-parallel and with fused dequant+dot so a quantized
 // expert is never fully expanded in memory. The CUDA backend mirrors these
 // semantics (see engine/kernels/cuda/).
+#include <cstdint>
 #include "aga/ops.hpp"
 
 #include <algorithm>

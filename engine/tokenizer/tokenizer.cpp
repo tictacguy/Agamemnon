@@ -1,3 +1,4 @@
+#include <memory>
 #include "aga/tokenizer.hpp"
 
 #include <algorithm>

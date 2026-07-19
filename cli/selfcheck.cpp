@@ -6,6 +6,7 @@
 //
 //     ./build/aga-run --model models/tiny --self-check
 //
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <memory>

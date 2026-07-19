@@ -1,3 +1,5 @@
+#include <cstdint>
+#include <memory>
 #include "aga/model.hpp"
 
 #include <algorithm>

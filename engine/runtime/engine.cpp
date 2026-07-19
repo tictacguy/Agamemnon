@@ -1,3 +1,5 @@
+#include <cstdint>
+#include <memory>
 #include "aga/engine.hpp"
 
 #include <stdexcept>
