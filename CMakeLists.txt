@@ -23,6 +23,12 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 # ----------------------------------------------------------------------------
 find_package(Threads REQUIRED)
 
+# CUDA architecture default must be set BEFORE any target is created so targets
+# inherit it (e.g. sm_60 for a Tesla P100). "native" detects this machine's GPU.
+if(AGA_CUDA AND NOT CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES native)
+endif()
+
 # ----------------------------------------------------------------------------
 # Core engine library (backend-agnostic, always CPU-capable)
 # ----------------------------------------------------------------------------
@@ -64,14 +70,12 @@ if(AGA_CUDA)
   file(GLOB_RECURSE AGA_CUDA_SOURCES CONFIGURE_DEPENDS
        engine/kernels/cuda/*.cu engine/cuda/*.cu)
   target_sources(aga PRIVATE ${AGA_CUDA_SOURCES})
-  set_target_properties(aga PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+  set_target_properties(aga PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")  # e.g. sm_60 for a P100
   target_compile_definitions(aga PUBLIC AGA_HAVE_CUDA=1)
   target_link_libraries(aga PUBLIC CUDA::cudart)
-  # Cover Ampere (A100), Ada (RTX 40 / L40), Hopper (H100), Blackwell (B200).
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set_target_properties(aga PROPERTIES CUDA_ARCHITECTURES "80;89;90")
-  endif()
-  message(STATUS "agamemnon: CUDA backend ENABLED")
+  message(STATUS "agamemnon: CUDA backend ENABLED (arch: ${CMAKE_CUDA_ARCHITECTURES})")
 else()
   message(STATUS "agamemnon: CUDA backend disabled (CPU-only build)")
 endif()

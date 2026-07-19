@@ -101,10 +101,14 @@ else
 fi
 
 if [ -z "$DTYPE" ]; then
-  if   [ "$RAM_GB" -ge 400 ]; then DTYPE="bf16"
-  elif [ "$RAM_GB" -ge 200 ]; then DTYPE="int8"
+  # Inkling is ~975B params: the whole expert set lives on SSD (int4 ≈ 488 GB,
+  # int8 ≈ 975 GB) while RAM caches the hot working set via mmap. Smaller on-disk
+  # dtype => more of it fits the page cache => fewer SSD faults. So prefer int4
+  # unless there is enough RAM to keep a large fraction resident.
+  if   [ "$RAM_GB" -ge 1100 ]; then DTYPE="bf16"
+  elif [ "$RAM_GB" -ge 600 ];  then DTYPE="int8"
   else DTYPE="int4"; fi
-  ui ok "recommended weight dtype for ${RAM_GB} GB RAM: ${DTYPE}"
+  ui ok "recommended on-disk weight dtype for ${RAM_GB} GB RAM: ${DTYPE}"
 fi
 
 # ---------------------------------------------------------------------------

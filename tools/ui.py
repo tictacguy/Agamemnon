@@ -26,7 +26,6 @@ try:
     from rich.panel import Panel
     from rich.rule import Rule
     from rich.text import Text
-    from rich.align import Align
     _HAVE_RICH = True
     console = Console()
 except Exception:  # rich not installed -> plain fallback
@@ -61,15 +60,15 @@ def cmd_splash():
         print("\n  A G A M E M N O N\n  a runtime for enormous sparse (MoE) models — built for Inkling\n")
         return
     cols = console.size.width
-    art = _render_image(width=min(72, max(40, cols - 8)))
+    art = _render_image(width=min(72, max(40, cols - 4)))
     console.print()
     if art is not None:
-        console.print(Align.center(art))
+        console.print(art)  # left-aligned
     title = Text()
     title.append("A G A M E M N O N\n", style=f"bold {GOLD}")
     title.append("run Inkling — 975B params, 41B active — on a server you can afford",
                  style=f"italic {STEEL}")
-    console.print(Align.center(title))
+    console.print(title)  # left-aligned, under the image
     console.print()
 
 
@@ -78,7 +77,7 @@ def cmd_step(num, title):
         print(f"\n==> [{num}] {title}")
         return
     console.print()
-    console.print(Rule(Text(f" {num}  {title} ", style=f"bold {GOLD}"), style=GOLD))
+    console.print(Rule(Text(f" {num}  {title} ", style=f"bold {GOLD}"), style=GOLD, align="left"))
 
 
 def cmd_ok(msg):
