@@ -110,23 +110,23 @@ def cmd_panel(title, body):
 
 
 def cmd_done(out_dir, port):
-    body = (
-        f"[bold]Start the server[/bold]\n"
-        f"  ./build/aga-serve --model {out_dir} --port {port}\n\n"
-        f"[bold]Query it[/bold]\n"
-        f"  curl http://localhost:{port}/v1/chat/completions \\\n"
-        f"    -H 'Content-Type: application/json' \\\n"
-        f"    -d '{{\"model\":\"{os.path.basename(out_dir)}\",\"messages\":"
-        f"[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'\n\n"
-        f"[bold]One-shot generate[/bold]\n"
-        f"  ./build/aga-run --model {out_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"
-    )
+    # Plain (box-free) lines so copy-paste never grabs border characters.
+    serve = f"nohup ./build/aga-serve --model {out_dir} --port {port} --device cpu > aga.log 2>&1 &"
+    query = (f"curl -s http://localhost:{port}/v1/chat/completions "
+             f"-H 'Content-Type: application/json' "
+             f"-d '{{\"model\":\"inkling\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'")
+    oneshot = f"./build/aga-run --model {out_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"
     if _HAVE_RICH:
         console.print()
-        console.print(Panel(body, title="[green]agamemnon is ready[/green]",
-                            border_style="green", expand=False))
+        console.print(Rule(Text(" agamemnon is ready ", style="bold green"), style="green", align="left"))
+        console.print("[bold]start the server in the background:[/bold]")
+        console.print("  " + serve, highlight=False, soft_wrap=True)
+        console.print("[bold]query it:[/bold]")
+        console.print("  " + query, highlight=False, soft_wrap=True)
+        console.print("[bold]or a one-shot generation:[/bold]")
+        console.print("  " + oneshot, highlight=False, soft_wrap=True)
     else:
-        print("\nagamemnon is ready.\n" + body.replace("[bold]", "").replace("[/bold]", ""))
+        print("\nagamemnon is ready.\n  " + serve + "\n  " + query + "\n  " + oneshot)
 
 
 def main():

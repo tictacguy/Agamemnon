@@ -51,8 +51,12 @@ std::unique_ptr<InferenceEngine> InferenceEngine::load(const std::string& model_
   const bool cuda_built = false;
 #endif
   bool gpu_present = detect_topology().has_cuda();
+  (void)cuda_built; (void)gpu_present;
 
-  if (want == "auto") want = (cuda_built && gpu_present) ? "cuda" : "cpu";
+  // The CUDA backend is being re-ported to the native safetensors loader, so
+  // "auto" resolves to CPU for now (the right backend for small-VRAM hosts:
+  // experts stream from RAM/SSD, not VRAM). Pass --device cuda to force it.
+  if (want == "auto") want = "cpu";
 
   if (want == "cuda") {
 #if defined(AGA_HAVE_CUDA)

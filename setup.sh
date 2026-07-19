@@ -17,7 +17,7 @@ SRC="${AGA_SRC:-}"                                 # existing HF checkpoint dir
 OUT="${AGA_OUT:-models/inkling}"                   # converted model dir
 DTYPE="${AGA_DTYPE:-}"                              # bf16 | int8 | int4 | nf4
 HF_ID="${AGA_MODEL_ID:-thinkingmachines/Inkling}"  # HF repo to pull if no local SRC
-PORT="${AGA_PORT:-8080}"
+PORT="${AGA_PORT:-31020}"   # exotic default port, override with AGA_PORT
 DO_BUILD=1; DO_CONVERT=1
 
 for arg in "$@"; do
