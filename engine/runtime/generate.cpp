@@ -2,6 +2,7 @@
 #include "aga/generate.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 #include "aga/log.hpp"
 
@@ -21,11 +22,22 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
   std::vector<float> logits(cfg.vocab_size);
   std::vector<int> history = prompt_ids;
 
-  // Prefill: run every prompt token; keep the last token's logits.
-  for (size_t i = 0; i < prompt_ids.size(); ++i) {
-    engine.forward(prompt_ids[i], logits.data());
+  // Prefill: run every prompt token, but compute logits only for the last one
+  // (skips the big lm_head projection on all the others). Progress is logged so
+  // long cold-cache prefills are visible in the server log.
+  using clock = std::chrono::steady_clock;
+  const size_t N = prompt_ids.size();
+  AGA_INFO("prefill: %zu prompt tokens", N);
+  auto t0 = clock::now();
+  for (size_t i = 0; i < N; ++i) {
+    auto tt = clock::now();
+    engine.forward(prompt_ids[i], (i + 1 == N) ? logits.data() : nullptr);
+    double dt = std::chrono::duration<double>(clock::now() - tt).count();
+    AGA_INFO("prefill %zu/%zu (%.2fs/tok)", i + 1, N, dt);
   }
-  result.prompt_tokens = static_cast<int>(prompt_ids.size());
+  AGA_INFO("prefill done in %.1fs; generating...",
+           std::chrono::duration<double>(clock::now() - t0).count());
+  result.prompt_tokens = static_cast<int>(N);
 
   auto is_stop = [&](int id) {
     if (id == tok.eos_id()) return true;
@@ -37,6 +49,7 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
   Sampler sampler(opts.sampling);
   result.finish_reason = "length";
 
+  auto gt0 = clock::now();
   for (int step = 0; step < opts.max_tokens; ++step) {
     int next = sampler.sample(logits.data(), cfg.vocab_size, history);
     if (is_stop(next)) { result.finish_reason = "stop"; break; }
@@ -49,8 +62,14 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
     if (on_piece && !on_piece(piece)) { result.finish_reason = "stop"; break; }
 
     if (engine.position() >= engine.max_context() - 1) { result.finish_reason = "length"; break; }
+    auto tt = clock::now();
     engine.forward(next, logits.data());
+    AGA_INFO("decode %d/%d (%.2fs/tok)", step + 1, opts.max_tokens,
+             std::chrono::duration<double>(clock::now() - tt).count());
   }
+  double gs = std::chrono::duration<double>(clock::now() - gt0).count();
+  AGA_INFO("generated %d tokens in %.1fs (%.2f tok/s)", result.completion_tokens, gs,
+           result.completion_tokens / (gs > 0 ? gs : 1));
   return result;
 }
 

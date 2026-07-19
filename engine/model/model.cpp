@@ -383,10 +383,14 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     add_inplace(seq.x_.data(), seq.moe_.data(), cfg.hidden_size);
   }
 
-  std::vector<float> fnw; dequant_1d(stw(final_norm_name_), fnw);
-  rmsnorm(seq.xb_.data(), seq.x_.data(), fnw.data(), cfg.hidden_size, cfg.rms_norm_eps);
-  linear(stw(lm_head_name_), seq.xb_.data(), logits);
-  if (cfg.logits_mup > 1.0) scale_inplace(logits, 1.0f / (float)cfg.logits_mup, cfg.vocab_size);
+  // Final norm + vocab projection only when logits are wanted. During prefill
+  // (logits == nullptr) we skip the 201024x6144 lm_head — a large saving.
+  if (logits) {
+    std::vector<float> fnw; dequant_1d(stw(final_norm_name_), fnw);
+    rmsnorm(seq.xb_.data(), seq.x_.data(), fnw.data(), cfg.hidden_size, cfg.rms_norm_eps);
+    linear(stw(lm_head_name_), seq.xb_.data(), logits);
+    if (cfg.logits_mup > 1.0) scale_inplace(logits, 1.0f / (float)cfg.logits_mup, cfg.vocab_size);
+  }
 
   seq.pos_++;
 }
