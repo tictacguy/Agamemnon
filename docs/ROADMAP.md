@@ -16,18 +16,24 @@ cluster. It is being built in milestones so each stage is usable on its own.
 - [x] OpenAI-compatible server (`/v1/chat/completions` streaming + non-streaming)
 - [x] `convert_hf.py` (streaming safetensors → agamemnon), `setup.sh` wizard
 
-## Inkling reconstruction (in progress)
+## Native architecture (done) & Inkling reconstruction (in progress)
 
-Inkling ships no modeling code, so its non-standard ops are being rebuilt from
-the config + tensor names (see [INKLING.md](INKLING.md)):
+The engine reads Inkling's native safetensors + config.json directly and streams
+fused experts by slice — **no conversion step** (this replaced the old
+`convert_hf.py` container). Remaining items rebuild Inkling's non-standard ops
+from the config + tensor names (see [INKLING.md](INKLING.md)):
 
-- [x] Config decode, layer schedule (dense 0–1, MoE 2–65), sliding/global,
-      sigmoid routing + selection bias + shared experts, chat template.
+- [x] Native `SafeTensors` reader (mmap, fused-expert slicing) — colibri st.h-style.
+- [x] `ModelConfig::from_hf_config` reads Inkling's config.json directly.
+- [x] `ExpertManager` streams sliced fused experts with madvise tiering, LFRU,
+      1-layer-ahead prefetch.
+- [x] Config decode, layer schedule (dense 0–1, MoE 2–65), sliding/global +
+      per-layer KV heads, sigmoid routing + selection bias + shared experts, µP.
 - [x] `rich` + `rich-pixels` setup wizard (renders the model art in-terminal).
 - [ ] Relative positional attention (`wr_du` + `rel_logits_proj`).
-- [ ] Short convolutions (`*_sconv`), QK-norm, attention log-scaling, µP scaling.
-- [ ] Converter for Inkling's real layout (fused experts → per-expert files).
-- [ ] tiktoken tokenizer loader (o200k-style, ~201k vocab).
+- [ ] Short convolutions (`*_sconv`), QK-norm, attention log-scaling.
+- [ ] tiktoken tokenizer loader (o200k-style, ~201k vocab) + chat template.
+- [ ] Re-port the CUDA backend onto the native loader.
 - [ ] Vision / audio input (text-only served first).
 
 ## V2 — CUDA backend

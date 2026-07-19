@@ -1,9 +1,12 @@
 #include <memory>
 #include "aga/tokenizer.hpp"
 
+#include <dirent.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -229,6 +232,182 @@ class BytesTokenizer : public Tokenizer {
  private:
   int bos_, eos_, vocab_;
 };
+
+// ---------------------------------------------------------------------------
+// tiktoken tokenizer (Inkling). Byte-level BPE where merge priority is the token
+// *rank* read from a .tiktoken file (`<base64 bytes> <rank>` per line). Special
+// chat tokens come from tokenizer_config.json and are matched before BPE.
+//
+// The pretokenization regex is an o200k-style approximation; exotic unicode
+// segmentation may differ from the reference, but ranks/specials are exact.
+// ---------------------------------------------------------------------------
+static int b64val(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+static std::string b64decode(const std::string& in) {
+  std::string out;
+  int val = 0, bits = -8;
+  for (char c : in) {
+    if (c == '=') break;
+    int d = b64val(c);
+    if (d < 0) continue;
+    val = (val << 6) | d;
+    bits += 6;
+    if (bits >= 0) { out.push_back(static_cast<char>((val >> bits) & 0xFF)); bits -= 8; }
+  }
+  return out;
+}
+
+class TiktokenTokenizer : public Tokenizer {
+ public:
+  TiktokenTokenizer(const std::string& tiktoken_path, const std::string& model_dir,
+                    const ModelConfig& cfg) {
+    bos_ = static_cast<int>(cfg.bos_token_id);
+    eos_ = static_cast<int>(cfg.eos_token_id);
+
+    std::ifstream f(tiktoken_path);
+    if (!f) throw std::runtime_error("cannot open " + tiktoken_path);
+    std::string line;
+    int max_id = 0;
+    while (std::getline(f, line)) {
+      auto sp = line.find(' ');
+      if (sp == std::string::npos) continue;
+      std::string bytes = b64decode(line.substr(0, sp));
+      int rank = std::atoi(line.c_str() + sp + 1);
+      ranks_[bytes] = rank;
+      if (rank >= (int)id_to_bytes_.size()) id_to_bytes_.resize(rank + 1);
+      id_to_bytes_[rank] = bytes;
+      max_id = std::max(max_id, rank);
+    }
+    load_special_tokens(model_dir);
+    vocab_size_ = std::max(max_id + 1, (int)cfg.vocab_size);
+    AGA_INFO("tiktoken tokenizer: %zu ranks, %zu special tokens, vocab=%d",
+             ranks_.size(), id_to_special_.size(), vocab_size_);
+  }
+
+  std::vector<int> encode(const std::string& text, bool add_bos) const override {
+    std::vector<int> out;
+    if (add_bos && bos_ >= 0) out.push_back(bos_);
+    size_t i = 0;
+    while (i < text.size()) {
+      int sid; size_t slen;
+      if (match_special(text, i, sid, slen)) { out.push_back(sid); i += slen; continue; }
+      // accumulate normal text up to the next special token
+      size_t j = i;
+      while (j < text.size()) { int s; size_t l; if (match_special(text, j, s, l)) break; ++j; }
+      encode_ordinary(text.substr(i, j - i), out);
+      i = j;
+    }
+    return out;
+  }
+
+  std::string decode_token(int id) const override {
+    auto it = id_to_special_.find(id);
+    if (it != id_to_special_.end()) return it->second;
+    if (id >= 0 && id < (int)id_to_bytes_.size()) return id_to_bytes_[id];
+    return "";
+  }
+
+  int vocab_size() const override { return vocab_size_; }
+  int bos_id() const override { return bos_; }
+  int eos_id() const override { return eos_; }
+
+ private:
+  void load_special_tokens(const std::string& model_dir) {
+    std::ifstream cf(model_dir + "/tokenizer_config.json");
+    if (!cf) return;
+    std::ostringstream ss; ss << cf.rdbuf();
+    Json j;
+    std::string err;
+    if (!Json::try_parse(ss.str(), j, err)) return;
+    const Json& dec = j["added_tokens_decoder"];
+    if (dec.is_object()) {
+      for (const auto& [id_str, tok] : dec.members()) {
+        int id = std::atoi(id_str.c_str());
+        std::string content = tok.get_string("content", "");
+        if (!content.empty()) { special_to_id_[content] = id; id_to_special_[id] = content; }
+      }
+    }
+  }
+
+  bool match_special(const std::string& text, size_t pos, int& id, size_t& len) const {
+    // Specials look like "<|...|>"; only attempt a match at that marker.
+    if (text[pos] != '<') return false;
+    for (const auto& [s, sid] : special_to_id_) {
+      if (s.size() <= text.size() - pos && text.compare(pos, s.size(), s) == 0) {
+        id = sid; len = s.size(); return true;
+      }
+    }
+    return false;
+  }
+
+  void encode_ordinary(const std::string& text, std::vector<int>& out) const {
+    static const std::regex pat(
+        R"('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\s[:alpha:][:digit:]]+|\s+)");
+    auto begin = std::sregex_iterator(text.begin(), text.end(), pat);
+    auto end = std::sregex_iterator();
+    if (begin == end && !text.empty()) { bpe(text, out); return; }
+    for (auto it = begin; it != end; ++it) bpe(it->str(), out);
+  }
+
+  // Byte-level BPE by rank: repeatedly merge the adjacent pair with the lowest
+  // rank until no ranked merge remains; emit each part's rank.
+  void bpe(const std::string& piece, std::vector<int>& out) const {
+    if (piece.empty()) return;
+    auto whole = ranks_.find(piece);
+    if (whole != ranks_.end()) { out.push_back(whole->second); return; }
+    std::vector<std::string> parts;
+    for (unsigned char c : piece) parts.emplace_back(1, static_cast<char>(c));
+    while (parts.size() > 1) {
+      int best = INT32_MAX; size_t bi = 0;
+      for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        auto r = ranks_.find(parts[i] + parts[i + 1]);
+        if (r != ranks_.end() && r->second < best) { best = r->second; bi = i; }
+      }
+      if (best == INT32_MAX) break;
+      parts[bi] += parts[bi + 1];
+      parts.erase(parts.begin() + bi + 1);
+    }
+    for (const auto& p : parts) {
+      auto r = ranks_.find(p);
+      if (r != ranks_.end()) out.push_back(r->second);
+      else for (unsigned char c : p) { auto rb = ranks_.find(std::string(1, (char)c)); if (rb != ranks_.end()) out.push_back(rb->second); }
+    }
+  }
+
+  std::unordered_map<std::string, int> ranks_;
+  std::vector<std::string> id_to_bytes_;
+  std::unordered_map<std::string, int> special_to_id_;
+  std::unordered_map<int, std::string> id_to_special_;
+  int vocab_size_ = 0, bos_ = -1, eos_ = -1;
+};
+
+// Search model_dir (and a tiktoken/ subdir) for a *.tiktoken vocab file.
+static std::string find_tiktoken_file(const std::string& model_dir) {
+  // Inkling ships it as tiktoken/tokenizer.model; also accept *.tiktoken.
+  std::ifstream probe(model_dir + "/tiktoken/tokenizer.model");
+  if (probe) return model_dir + "/tiktoken/tokenizer.model";
+  for (const std::string& sub : {std::string(), std::string("/tiktoken")}) {
+    std::string dir = model_dir + sub;
+    DIR* d = opendir(dir.c_str());
+    if (!d) continue;
+    struct dirent* e;
+    std::string found;
+    while ((e = readdir(d))) {
+      std::string n = e->d_name;
+      if ((n.size() > 9 && n.substr(n.size() - 9) == ".tiktoken") ||
+          n == "tokenizer.model") { found = dir + "/" + n; break; }
+    }
+    closedir(d);
+    if (!found.empty()) return found;
+  }
+  return "";
+}
 }  // namespace
 
 std::unique_ptr<Tokenizer> Tokenizer::load(const std::string& model_dir,
@@ -236,13 +415,16 @@ std::unique_ptr<Tokenizer> Tokenizer::load(const std::string& model_dir,
   if (cfg.tokenizer == "bytes") {
     return std::make_unique<BytesTokenizer>(cfg);
   }
+  // Inkling ships a tiktoken vocab; prefer it.
+  if (cfg.tokenizer == "tiktoken" || cfg.tokenizer.empty()) {
+    std::string tt = find_tiktoken_file(model_dir);
+    if (!tt.empty()) return std::make_unique<TiktokenTokenizer>(tt, model_dir, cfg);
+  }
   const std::string path = model_dir + "/tokenizer.json";
   std::ifstream probe(path);
-  if (!probe) {
-    AGA_WARN("no tokenizer.json found; falling back to byte tokenizer");
-    return std::make_unique<BytesTokenizer>(cfg);
-  }
-  return std::make_unique<BpeTokenizer>(path, cfg);
+  if (probe) return std::make_unique<BpeTokenizer>(path, cfg);
+  AGA_WARN("no tiktoken/tokenizer.json found; falling back to byte tokenizer");
+  return std::make_unique<BytesTokenizer>(cfg);
 }
 
 }  // namespace aga

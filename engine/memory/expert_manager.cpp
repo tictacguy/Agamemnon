@@ -1,5 +1,3 @@
-#include <cstdint>
-#include <memory>
 #include "aga/expert_manager.hpp"
 
 #include <algorithm>
@@ -10,7 +8,6 @@
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
-#include <sys/types.h>
 #else
 #include <unistd.h>
 #endif
@@ -20,243 +17,157 @@ namespace aga {
 static size_t host_ram_bytes() {
 #if defined(__APPLE__)
   int mib[2] = {CTL_HW, HW_MEMSIZE};
-  uint64_t mem = 0;
-  size_t len = sizeof(mem);
-  if (sysctl(mib, 2, &mem, &len, nullptr, 0) == 0) return mem;
-  return size_t(8) << 30;
+  uint64_t mem = 0; size_t len = sizeof(mem);
+  return sysctl(mib, 2, &mem, &len, nullptr, 0) == 0 ? mem : (size_t(8) << 30);
 #else
-  long pages = sysconf(_SC_PHYS_PAGES);
-  long page_size = sysconf(_SC_PAGE_SIZE);
-  if (pages > 0 && page_size > 0) return static_cast<size_t>(pages) * page_size;
-  return size_t(8) << 30;
+  long p = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGE_SIZE);
+  return (p > 0 && ps > 0) ? static_cast<size_t>(p) * ps : (size_t(8) << 30);
 #endif
 }
 
-// Approximate the on-disk byte size of one expert (gate+up+down) for sizing.
-static size_t expert_byte_estimate(const ModelConfig& cfg) {
-  const int64_t inter = cfg.moe_intermediate;
-  const int64_t hidden = cfg.hidden_size;
-  const int64_t elems = 3 * inter * hidden;  // gate, up, down
-  return dtype_storage_bytes(cfg.weight_dtype, static_cast<size_t>(elems));
-}
-
-ExpertManager::ExpertManager(std::string model_dir, const ModelConfig& cfg,
-                             size_t max_resident_experts)
-    : model_dir_(std::move(model_dir)), cfg_(cfg) {
-  if (max_resident_experts == 0) {
+ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size_t max_resident)
+    : st_(st), cfg_(cfg), inter_(cfg.moe_intermediate), hidden_(cfg.hidden_size) {
+  if (max_resident == 0) {
     if (const char* e = std::getenv("AGA_EXPERT_CACHE")) {
       long v = std::atol(e);
-      if (v > 0) max_resident_experts = static_cast<size_t>(v);
+      if (v > 0) max_resident = static_cast<size_t>(v);
     }
   }
-  if (max_resident_experts == 0) {
-    // Use up to ~60% of RAM for the resident expert working set.
+  if (max_resident == 0) {
+    // Bytes per expert (w13 gate+up + w2 down), then ~60% of RAM as the budget.
+    const size_t per = dtype_storage_bytes(cfg.weight_dtype,
+                                           static_cast<size_t>(3) * inter_ * hidden_);
     const size_t budget = static_cast<size_t>(host_ram_bytes() * 0.60);
-    const size_t per = std::max<size_t>(1, expert_byte_estimate(cfg));
-    max_resident_experts = std::max<size_t>(cfg.n_active_experts * 4, budget / per);
+    max_resident = std::max<size_t>(cfg.n_active_experts * 4, per ? budget / per : 1024);
   }
-  // Never smaller than a couple of layers' worth of active experts, so a single
-  // layer step can never evict an expert it is about to use.
   const size_t floor = static_cast<size_t>(cfg.n_active_experts + cfg.n_shared_experts + 4) * 2;
-  capacity_ = std::max(floor, max_resident_experts);
+  capacity_ = std::max(floor, max_resident);
   stats_.capacity = capacity_;
-
-  AGA_INFO("ExpertManager: capacity=%zu experts (~%.1f GB), est %.1f MB/expert",
+  AGA_INFO("ExpertManager(safetensors): capacity=%zu experts, %.1f MB/expert",
            capacity_,
-           capacity_ * expert_byte_estimate(cfg) / 1e9,
-           expert_byte_estimate(cfg) / 1e6);
-
-  pf_thread_ = std::thread([this] { prefetch_worker(); });
+           dtype_storage_bytes(cfg.weight_dtype, (size_t)3 * inter_ * hidden_) / 1e6);
 }
 
-ExpertManager::~ExpertManager() {
-  // Set stop_ while holding pf_mu_ so the worker cannot decide to wait after we
-  // notify (that lost-wakeup would deadlock the join below).
-  {
-    std::lock_guard<std::mutex> lock(pf_mu_);
-    stop_.store(true);
-  }
-  pf_cv_.notify_all();
-  if (pf_thread_.joinable()) pf_thread_.join();
+std::string ExpertManager::w13_name(int64_t layer) const {
+  char b[96];
+  std::snprintf(b, sizeof(b), "model.llm.layers.%lld.mlp.experts.w13_weight", (long long)layer);
+  return b;
+}
+std::string ExpertManager::w2_name(int64_t layer) const {
+  char b[96];
+  std::snprintf(b, sizeof(b), "model.llm.layers.%lld.mlp.experts.w2_weight", (long long)layer);
+  return b;
 }
 
-std::string ExpertManager::expert_path(int64_t layer, int64_t expert) const {
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "weights/layer_%03lld/expert_%03lld.bin",
-                static_cast<long long>(layer), static_cast<long long>(expert));
-  return model_dir_ + "/" + buf;
+// Build the three weight refs for expert e by slicing the fused tensors.
+// w13: [E, 2*inter, hidden]  -> gate = rows[0,inter), up = rows[inter,2inter)
+// w2 : [E, hidden, inter]    -> down
+ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
+  ExpertHandle h;
+  const SafeTensors::View* w13 = st_->find(w13_name(layer));
+  const SafeTensors::View* w2 = st_->find(w2_name(layer));
+  if (!w13 || !w2) return h;
+  const DType dt = w13->dtype;
+  const int bits = dtype_bits(dt);
+  const int64_t gate_up_elems = 2 * inter_ * hidden_;
+  const int64_t down_elems = hidden_ * inter_;
+  const uint8_t* w13_base = w13->data + (gate_up_elems * e * bits) / 8;
+  const uint8_t* w2_base = w2->data + (down_elems * e * bits) / 8;
+
+  h.gate.data = w13_base;
+  h.gate.dtype = dt; h.gate.rows = inter_; h.gate.cols = hidden_;
+  h.up.data = w13_base + (inter_ * hidden_ * bits) / 8;
+  h.up.dtype = dt; h.up.rows = inter_; h.up.cols = hidden_;
+  h.down.data = w2_base;
+  h.down.dtype = w2->dtype; h.down.rows = hidden_; h.down.cols = inter_;
+  return h;
 }
 
-bool ExpertManager::load_locked(int64_t /*k*/, int64_t layer, int64_t expert, Entry& entry) {
-  auto file = std::make_unique<TensorFile>();
-  const std::string path = expert_path(layer, expert);
-  if (!file->open(path)) {
-    AGA_ERROR("failed to load expert L%lld E%lld from %s: %s",
-              (long long)layer, (long long)expert, path.c_str(), file->error().c_str());
-    return false;
-  }
-  const WeightRef* g = file->get("gate");
-  const WeightRef* u = file->get("up");
-  const WeightRef* d = file->get("down");
-  if (!g || !u || !d) {
-    AGA_ERROR("expert %s missing gate/up/down tensors", path.c_str());
-    return false;
-  }
-  entry.handle = {*g, *u, *d};
-  file->advise_willneed();
-  entry.file = std::move(file);
-  entry.location = Location::RAM;
-  return true;
-}
-
-void ExpertManager::touch_lru_locked(int64_t k, Entry& entry) {
-  if (entry.in_lru) lru_.erase(entry.lru_it);
-  lru_.push_front(k);
-  entry.lru_it = lru_.begin();
-  entry.in_lru = true;
+void ExpertManager::advise(int64_t layer, int64_t e, bool willneed) const {
+  const int bits = dtype_bits(cfg_.weight_dtype);
+  const int64_t w13_elems = 2 * inter_ * hidden_;
+  const int64_t w2_elems = hidden_ * inter_;
+  st_->advise_range(w13_name(layer), (w13_elems * e * bits) / 8, (w13_elems * bits) / 8, willneed);
+  st_->advise_range(w2_name(layer), (w2_elems * e * bits) / 8, (w2_elems * bits) / 8, willneed);
 }
 
 void ExpertManager::evict_if_needed_locked() {
   size_t resident = 0;
-  for (auto& [k, e] : entries_) if (e.file) ++resident;
-  while (resident > capacity_ && !lru_.empty()) {
-    // Walk from the back (least recent) to find an unpinned victim.
-    auto it = lru_.end();
-    bool evicted = false;
-    while (it != lru_.begin()) {
-      --it;
-      int64_t vk = *it;
-      auto ei = entries_.find(vk);
-      if (ei == entries_.end() || !ei->second.file || ei->second.pinned) continue;
-      Entry& victim = ei->second;
-      victim.file->advise_dontneed();
-      victim.file.reset();
-      victim.location = Location::SSD;
-      lru_.erase(it);
-      victim.in_lru = false;
-      ++stats_.evictions;
-      --resident;
-      evicted = true;
-      break;
+  for (auto& [k, s] : slots_) if (s.resident) ++resident;
+  while (resident > capacity_) {
+    // LFRU: evict the coldest non-pinned resident (freq primary, recency tiebreak).
+    int64_t victim = -1;
+    uint64_t worst = UINT64_MAX;
+    for (auto& [k, s] : slots_) {
+      if (!s.resident || s.pinned) continue;
+      uint32_t age = clock_ - s.last, recent = age < 255 ? 255 - age : 0;
+      uint64_t score = (static_cast<uint64_t>(s.heat) << 8) | recent;
+      if (score < worst) { worst = score; victim = k; }
     }
-    if (!evicted) break;  // everything remaining is pinned
+    if (victim < 0) break;  // all resident experts are pinned
+    Slot& s = slots_[victim];
+    advise(victim / cfg_.n_routed_experts, victim % cfg_.n_routed_experts, /*willneed=*/false);
+    s.resident = false;
+    ++stats_.evictions;
+    --resident;
   }
 }
 
 ExpertHandle ExpertManager::acquire(int64_t layer, int64_t expert) {
-  const int64_t k = key(layer, expert);
+  ExpertHandle h = slice(layer, expert);  // pure, cheap
   std::lock_guard<std::mutex> lock(mu_);
   ++stats_.acquires;
-  ++popularity_[k];
-
-  Entry& e = entries_[k];
-  ++e.uses;
-  if (e.file) {
+  Slot& s = slots_[key(layer, expert)];
+  s.heat++;
+  s.last = clock_++;
+  if (s.resident) {
     ++stats_.hits;
-    touch_lru_locked(k, e);
-    return e.handle;
+  } else {
+    ++stats_.misses;
+    advise(layer, expert, /*willneed=*/true);  // fault the slice in
+    s.resident = true;
+    evict_if_needed_locked();
   }
-  // Miss: fault in from SSD.
-  ++stats_.misses;
-  if (!load_locked(k, layer, expert, e)) {
-    entries_.erase(k);
-    return ExpertHandle{};  // invalid handle signals load failure
-  }
-  touch_lru_locked(k, e);
-  evict_if_needed_locked();
-  return e.handle;
+  return h;
 }
 
 void ExpertManager::prefetch(int64_t layer, int64_t expert) {
-  const int64_t k = key(layer, expert);
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = entries_.find(k);
-    if (it != entries_.end() && it->second.file) return;  // already resident
-  }
-  {
-    std::lock_guard<std::mutex> lock(pf_mu_);
-    if (prefetch_q_.size() < 4096) prefetch_q_.push_back(k);
-  }
-  pf_cv_.notify_one();
-}
-
-void ExpertManager::prefetch_worker() {
-  while (!stop_.load()) {
-    int64_t k;
-    {
-      std::unique_lock<std::mutex> lock(pf_mu_);
-      pf_cv_.wait(lock, [&] { return stop_.load() || !prefetch_q_.empty(); });
-      if (stop_.load()) return;
-      k = prefetch_q_.front();
-      prefetch_q_.pop_front();
-    }
-    const int64_t layer = k / cfg_.n_routed_experts;
-    const int64_t expert = k % cfg_.n_routed_experts;
-    std::lock_guard<std::mutex> lock(mu_);
-    Entry& e = entries_[k];
-    if (e.file) continue;
-    if (load_locked(k, layer, expert, e)) {
-      touch_lru_locked(k, e);
-      evict_if_needed_locked();
-      ++stats_.prefetches;
-    } else {
-      entries_.erase(k);
-    }
-  }
+  std::lock_guard<std::mutex> lock(mu_);
+  Slot& s = slots_[key(layer, expert)];
+  if (s.resident) return;
+  advise(layer, expert, /*willneed=*/true);
+  s.resident = true;
+  ++stats_.prefetches;
+  evict_if_needed_locked();
 }
 
 void ExpertManager::set_pinned(int64_t layer, int64_t expert, bool pinned) {
-  const int64_t k = key(layer, expert);
   std::lock_guard<std::mutex> lock(mu_);
-  Entry& e = entries_[k];
-  if (pinned && !e.file) {
-    if (!load_locked(k, layer, expert, e)) { entries_.erase(k); return; }
-    touch_lru_locked(k, e);
-  }
-  e.pinned = pinned;
-  if (e.file) {
-    if (pinned) e.file->pin();
-    else e.file->unpin();
-  }
+  Slot& s = slots_[key(layer, expert)];
+  s.pinned = pinned;
+  if (pinned && !s.resident) { advise(layer, expert, true); s.resident = true; }
 }
 
 void ExpertManager::pin_hot_experts(size_t top_n) {
-  std::vector<std::pair<uint64_t, int64_t>> ranked;
+  std::vector<std::pair<uint32_t, int64_t>> ranked;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    ranked.reserve(popularity_.size());
-    for (auto& [k, c] : popularity_) ranked.emplace_back(c, k);
+    for (auto& [k, s] : slots_) ranked.emplace_back(s.heat, k);
   }
-  std::partial_sort(ranked.begin(),
-                    ranked.begin() + std::min(top_n, ranked.size()),
+  std::partial_sort(ranked.begin(), ranked.begin() + std::min(top_n, ranked.size()),
                     ranked.end(), std::greater<>());
-  for (size_t i = 0; i < std::min(top_n, ranked.size()); ++i) {
-    int64_t k = ranked[i].second;
-    set_pinned(k / cfg_.n_routed_experts, k % cfg_.n_routed_experts, true);
-  }
-}
-
-Location ExpertManager::location_of(int64_t layer, int64_t expert) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto it = entries_.find(key(layer, expert));
-  if (it == entries_.end() || !it->second.file) return Location::SSD;
-  return it->second.location;
+  for (size_t i = 0; i < std::min(top_n, ranked.size()); ++i)
+    set_pinned(ranked[i].second / cfg_.n_routed_experts,
+               ranked[i].second % cfg_.n_routed_experts, true);
 }
 
 ExpertManagerStats ExpertManager::stats() const {
   std::lock_guard<std::mutex> lock(mu_);
   ExpertManagerStats s = stats_;
-  s.resident = 0;
-  s.pinned = 0;
-  s.resident_bytes = 0;
-  for (auto& [k, e] : entries_) {
-    if (e.file) {
-      ++s.resident;
-      s.resident_bytes += e.file->byte_size();
-      if (e.pinned) ++s.pinned;
-    }
-  }
+  s.resident = 0; s.pinned = 0;
+  for (auto& [k, sl] : slots_) { if (sl.resident) ++s.resident; if (sl.pinned) ++s.pinned; }
+  const size_t per = dtype_storage_bytes(cfg_.weight_dtype, (size_t)3 * inter_ * hidden_);
+  s.resident_bytes = s.resident * per;
   return s;
 }
 

@@ -1,118 +1,68 @@
-# Model format
+# Model format — read natively, no conversion
 
-An agamemnon model is a directory:
-
-```
-models/inkling/
-├── model.json                    # architecture description (the abstraction layer)
-├── tokenizer.json                # HuggingFace tokenizer (byte-level BPE), optional
-└── weights/
-    ├── model.bin                 # embed_tokens, final_norm, lm_head
-    ├── layer_000/
-    │   ├── layer.bin             # input_norm, post_attn_norm, q/k/v/o_proj, router,
-    │   │                         #   [router_bias], [shared_gate/up/down | ffn_gate/up/down]
-    │   ├── expert_000.bin        # gate, up, down   (one file per expert)
-    │   ├── expert_001.bin
-    │   └── ...
-    ├── layer_001/
-    └── ...
-```
-
-Per-expert files are the point: each expert is independently mmap-able, so the
-`ExpertManager` can fault, evict, pin and prefetch experts at single-expert
-granularity. Attention/router/norm weights are small and comparatively hot, so
-they are grouped per layer in `layer.bin` and kept resident.
-
-## `model.json`
-
-Architecture-independent. The engine never branches on the model name.
-
-```json
-{
-  "architecture": "moe_transformer",
-  "name": "inkling",
-  "hidden_size": 7168,
-  "layers": 96,
-  "n_heads": 56,
-  "n_kv_heads": 8,
-  "head_dim": 128,
-  "vocab_size": 152064,
-  "max_seq_len": 8192,
-  "rms_norm_eps": 1e-6,
-  "rope_theta": 10000.0,
-  "is_moe": true,
-  "experts": 512,
-  "active_experts": 8,
-  "shared_experts": 1,
-  "moe_intermediate": 2048,
-  "intermediate_size": 18432,
-  "first_k_dense": 1,
-  "norm_topk_prob": true,
-  "routed_scaling": 1.0,
-  "scoring_func": "sigmoid",
-  "router_has_bias": true,
-  "n_group": 8,
-  "topk_group": 4,
-  "dtype": "bf16",
-  "weight_dtype": "int4",
-  "quant_group_size": 128,
-  "tokenizer": "bpe",
-  "bos_token_id": 1,
-  "eos_token_id": 2
-}
-```
-
-Values above are illustrative. Most HuggingFace config keys are accepted as
-aliases (`num_hidden_layers`, `num_key_value_heads`, `n_routed_experts`,
-`num_experts_per_tok`, …) so `convert_hf.py` can fill them straight from the
-source `config.json`.
-
-## Binary container
-
-Each `.bin` is a flat sequence of tensor records (see
-`engine/include/aga/weights_format.hpp`, mirrored by `tools/aga_format.py`):
+agamemnon does not have its own model format. It reads Inkling's HuggingFace
+checkpoint **as downloaded**:
 
 ```
-[ 128-byte header ][ data ][ scales (f32, optional) ][ zeros (f32, optional) ]
-[ 128-byte header ][ data ]...
+inkling/                     (a HF snapshot dir)
+├── config.json              # architecture (text_config); read directly into ModelConfig
+├── model-*.safetensors      # weight shards, memory-mapped and indexed by tensor name
+├── tokenizer_config.json    # tiktoken special tokens
+└── chat_template.jinja      # prompt format
 ```
 
-Header (little-endian, packed):
+No `convert_hf.py`, no per-expert files, no re-quantization pass. Point
+`aga-serve --model <dir>` at the checkpoint and it streams.
 
-| field       | type       | meaning                                   |
-|-------------|------------|-------------------------------------------|
-| magic       | char[4]    | `"AGTN"`                                  |
-| name        | char[32]   | tensor name, null-padded                  |
-| dtype       | u32        | `aga::DType` (0=f32 … 6=nf4)              |
-| group_size  | u32        | int4/nf4 group size (0 ⇒ per-row)         |
-| flags       | u32        | bit0 has_scales, bit1 has_zeros           |
-| ndim        | u32        | number of valid dims                      |
-| dims[6]     | u64×6      | logical shape                             |
-| data_bytes  | u64        | weight payload length                     |
-| scales_bytes| u64        | f32 scales length                         |
-| zeros_bytes | u64        | f32 zeros length                          |
+## How it reads
 
-Matrices are row-major `[rows, cols]` = `[out_features, in_features]`, i.e. torch
-`nn.Linear.weight`, computing `y[rows] = W @ x[cols]`.
+`SafeTensors` (`engine/core/safetensors.cpp`, à la colibri's `st.h`) mmaps every
+`*.safetensors` shard and indexes all tensors by name from the 8-byte-length +
+JSON header. A tensor becomes a zero-copy `WeightRef` into the mmap; the kernels
+dequantize BF16 on the fly, so nothing is materialized in full precision.
 
-## Quantization schemes
+### Fused experts are sliced, not split
 
-| dtype | storage | scale scheme |
-|-------|---------|--------------|
-| f32/f16/bf16 | raw | none |
-| f8_e4m3 | 1 byte/elem | none |
-| int8  | 1 byte/elem (int8) | symmetric, **per-row** scale |
-| int4  | 2 codes/byte | asymmetric, **per-group** scale + zero along input dim |
-| nf4   | 2 codes/byte | NF4 lookup, **per-group** scale |
+Inkling stores all 256 experts of a layer in two fused tensors:
 
-4-bit packing: element `2k` in the low nibble, `2k+1` in the high nibble. Kernels
-dequantize on the fly (`row_dot` / `dequant_row`), so a cold int4 expert is read
-straight from its packed bytes — never expanded to bf16 in RAM.
+```
+model.llm.layers.{L}.mlp.experts.w13_weight   # [E, 2*inter, hidden]  (gate+up)
+model.llm.layers.{L}.mlp.experts.w2_weight    # [E, hidden, inter]    (down)
+```
 
-## Adapting the converter
+`ExpertManager::acquire(layer, e)` points three `WeightRef`s at expert `e`'s byte
+range inside those tensors (gate = rows `[0,inter)`, up = `[inter,2*inter)`, down
+from `w2`) and `madvise`s just that slice resident. There is never a copy or a
+49k-file explosion — the whole ~2 TB model is two-plus files on disk.
 
-`tools/convert_hf.py` auto-detects Mixtral and DeepSeek-style tensor names. If
-Inkling uses different names, add an entry to `NAME_SCHEMES` (templates use `{L}`
-for layer and `{E}` for expert). The script prints unresolved keys so you can map
-them. Attention/norm/router names, expert `gate_proj/up_proj/down_proj`, and
-shared/dense FFN are all configurable there.
+## Tensor names (Inkling)
+
+```
+model.llm.embed.weight / embed_norm.weight / norm.weight / unembed.weight
+model.llm.layers.{L}.attn_norm.weight, mlp_norm.weight
+model.llm.layers.{L}.attn.{q_proj,k_proj,v_proj,o_proj}.weight   (Inkling: wq_du/wk_dv/wv_dv/wo_ud)
+model.llm.layers.{L}.mlp.gate.weight, gate.bias                  (router + selection bias)
+model.llm.layers.{L}.mlp.experts.w13_weight, w2_weight           (fused, sliced per expert)
+model.llm.layers.{L}.mlp.shared_experts.shared_w13_weight, shared_w2_weight
+model.llm.layers.{L}.mlp.w13_dn.weight, w2_md.weight             (dense layers 0..dense_mlp_idx-1)
+```
+
+The loader accepts both the standard attention names (`q_proj`) and Inkling's
+(`wq_du`), so the same code reads the tiny test model and the real checkpoint.
+
+## config.json → ModelConfig
+
+`ModelConfig::from_hf_config` reads `text_config` and maps the real field names:
+`num_hidden_layers`, `num_attention_heads`, `num_key_value_heads` /
+`swa_num_key_value_heads` (per-layer KV heads), `n_routed_experts`,
+`num_experts_per_tok`, `n_shared_experts`, `intermediate_size` /
+`dense_intermediate_size`, `dense_mlp_idx`, `route_scale`, `gate_activation`,
+`use_gate_bias`, `norm_after_topk`, `sliding_window_size`, `local_layer_ids`,
+`d_rel` / `rel_extent`, `log_scaling_*`, `logits_mup_width_multiplier`,
+`use_embed_norm`, `use_sconv`.
+
+## The tiny test model
+
+`tools/make_tiny_model.py` writes a real (tiny) `config.json` + `model.safetensors`
+in exactly this layout — fused experts and all — so the native path is exercised
+end to end on a laptop without the 2 TB download.

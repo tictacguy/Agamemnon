@@ -100,15 +100,10 @@ else
   ui warn "no NVIDIA GPU detected — building the CPU backend (works, just slower)"
 fi
 
-if [ -z "$DTYPE" ]; then
-  # Inkling is ~975B params: the whole expert set lives on SSD (int4 ≈ 488 GB,
-  # int8 ≈ 975 GB) while RAM caches the hot working set via mmap. Smaller on-disk
-  # dtype => more of it fits the page cache => fewer SSD faults. So prefer int4
-  # unless there is enough RAM to keep a large fraction resident.
-  if   [ "$RAM_GB" -ge 1100 ]; then DTYPE="bf16"
-  elif [ "$RAM_GB" -ge 600 ];  then DTYPE="int8"
-  else DTYPE="int4"; fi
-  ui ok "recommended on-disk weight dtype for ${RAM_GB} GB RAM: ${DTYPE}"
+# Inkling's BF16 weights (~2 TB) live on SSD and stream on demand; the page
+# cache holds the hot working set in RAM. No conversion or quantization needed.
+if [ "$DISK_GB" -lt 2200 ]; then
+  ui warn "Inkling BF16 is ~2 TB on disk; you have ${DISK_GB} GB free"
 fi
 
 # ---------------------------------------------------------------------------
@@ -133,33 +128,30 @@ ui step "4/6" "Python tools environment"
 ui ok "numpy ready (torch/safetensors installed on demand for conversion)"
 
 # ---------------------------------------------------------------------------
-ui step "5/6" "Inkling weights"
+ui step "5/6" "Locating Inkling"
 # ---------------------------------------------------------------------------
-if [ "$DO_CONVERT" = "1" ]; then
-  if [ -f "$OUT/model.json" ]; then
-    ui ok "converted model already present at $OUT — skipping conversion"
-  else
-    if [ -z "$SRC" ]; then
-      ui panel "Download" "Inkling is ~2 TB in BF16. Pulling $HF_ID from the Hub.\nSet AGA_SRC=/path if it is already on disk to skip this."
-      command -v huggingface-cli >/dev/null || "$PY" -m pip install -q huggingface_hub >/dev/null 2>&1 || true
-      SRC="$ROOT/hf_download/$(basename "$HF_ID")"
-      huggingface-cli download "$HF_ID" --local-dir "$SRC" || die "download failed"
-    fi
-    [ -f "$SRC/config.json" ] || die "no config.json in '$SRC'"
-    ui ok "source checkpoint: $SRC"
-    if ! "$PY" -c "import torch, safetensors" 2>/dev/null; then
-      [ "$(ask 'Install torch + safetensors to convert? (y/n)' y)" = "y" ] && \
-        "$PY" -m pip install -q torch safetensors >/dev/null || die "torch/safetensors required"
-    fi
-    ui ok "converting weights as ${DTYPE} (this takes a while)"
-    "$PY" tools/convert_hf.py --src "$SRC" --out "$OUT" --name "$(basename "$OUT")" --dtype "$DTYPE"
-    ui ok "converted model written to $OUT"
-  fi
-else
-  ui warn "skipping conversion"
+# No conversion: the engine reads Inkling's native config.json + *.safetensors
+# directly and streams experts from disk. We only need to point at the checkpoint.
+if [ -z "$SRC" ]; then
+  "$PY" -m pip install -q huggingface_hub >/dev/null 2>&1 || true
+  SRC="$("$PY" "$ROOT/tools/find_inkling.py" "$HF_ID" 2>/dev/null || true)"
+  [ -n "$SRC" ] && ui ok "found Inkling: $SRC"
 fi
+if [ -z "$SRC" ]; then
+  ui panel "Download" "Inkling not found locally. Pulling $HF_ID (~2 TB BF16). Set AGA_SRC=/path to skip."
+  SRC="$ROOT/hf_download/$(basename "$HF_ID")"
+  if command -v hf >/dev/null 2>&1; then
+    hf download "$HF_ID" --local-dir "$SRC" || die "download failed"
+  else
+    "$PY" -c "from huggingface_hub import snapshot_download as d; print(d('$HF_ID', local_dir='$SRC'))" \
+      || die "download failed (install huggingface_hub, or set AGA_SRC to a local copy)"
+  fi
+fi
+[ -f "$SRC/config.json" ] || die "no config.json in '$SRC'"
+MODEL="$SRC"
+ui ok "serving directly from the native checkpoint (no conversion): $MODEL"
 
 # ---------------------------------------------------------------------------
 ui step "6/6" "Ready"
 # ---------------------------------------------------------------------------
-ui done "$OUT" "$PORT"
+ui done "$MODEL" "$PORT"

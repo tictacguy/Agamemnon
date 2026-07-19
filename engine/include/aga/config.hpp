@@ -53,6 +53,23 @@ struct ModelConfig {
   int64_t n_group = 0;             // expert groups for grouped top-k (0 => disabled)
   int64_t topk_group = 0;          // groups kept before per-expert top-k
 
+  // Inkling-specific: hybrid attention KV heads differ by layer type; experts
+  // are fused into one [E, ...] tensor per layer (streamed by slice); relative
+  // positional attention; short convs; attention log-scaling; µP logit scale.
+  int64_t n_kv_heads_sliding = 0;  // KV heads on sliding layers (swa); 0 => same as global
+  std::vector<int64_t> local_layer_ids;  // layers using sliding-window attention
+  bool    fused_experts = false;   // experts stored as fused [E, ...] safetensors
+  int64_t d_rel = 0;               // relative-attention dim (0 => none)
+  int64_t rel_extent = 0;          // relative-distance clamp
+  double  log_scaling_n_floor = 0; // 0 => attention log-scaling disabled
+  double  log_scaling_alpha = 0;
+  double  logits_mup = 1.0;        // divide final logits by this (µP)
+  bool    use_embed_norm = false;  // RMSNorm on embeddings before layer 0
+  bool    use_sconv = false;       // short (depthwise causal) convolution
+  int64_t sconv_kernel = 0;
+  bool    use_global_scale = false;// µP scalar on router logits
+  bool    shared_expert_sink = false;
+
   // Numerics
   DType   dtype = DType::BF16;         // compute/reference dtype
   DType   weight_dtype = DType::BF16;  // on-disk expert/weight storage dtype
@@ -70,16 +87,25 @@ struct ModelConfig {
   int64_t kv_dim() const { return n_kv_heads * head_dim; }
   int64_t q_dim() const { return n_heads * head_dim; }
 
-  // Whether `layer` uses local (sliding-window) attention. With
-  // global_attn_every_n = k, layers where (layer+1) % k == 0 stay global.
+  // Whether `layer` uses local (sliding-window) attention. Prefers an explicit
+  // `local_layer_ids` list (Inkling); else falls back to global_attn_every_n.
   bool layer_is_sliding(int64_t layer) const {
+    if (!local_layer_ids.empty()) {
+      for (int64_t id : local_layer_ids) if (id == layer) return true;
+      return false;
+    }
     if (sliding_window <= 0) return false;
     if (global_attn_every_n <= 0) return true;
     return ((layer + 1) % global_attn_every_n) != 0;
   }
+  // KV heads for a given layer (sliding layers may use a different count).
+  int64_t kv_heads_for(int64_t layer) const {
+    return (layer_is_sliding(layer) && n_kv_heads_sliding > 0) ? n_kv_heads_sliding : n_kv_heads;
+  }
 
   // Load / validate.
-  static ModelConfig from_json_file(const std::string& path);
+  static ModelConfig from_json_file(const std::string& path);      // agamemnon model.json
+  static ModelConfig from_hf_config(const std::string& model_dir);  // native HF config.json
   std::string to_json() const;
   void validate() const;  // throws std::runtime_error on inconsistency
 };

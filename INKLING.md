@@ -114,20 +114,27 @@ are skipped for text serving.
 - [x] Chat template (`chat_template.jinja`) + tiktoken special tokens.
 - [x] Multimodal skip (vision/audio/MTP → convert LM only).
 
-**Reconstructing (best-effort from tensor names — no reference code exists):**
+**Reconstructed from the real tensor shapes (dumped from the checkpoint) and
+validated for plumbing on an Inkling-shaped tiny model:**
 
-- [ ] **Relative positional attention** — `wr_du` projects the input into a
-      relative-query space, `rel_logits_proj.proj` (`d_rel=16`) turns
-      relative offsets (clamped to `rel_extent=1024`) into additive QK logits.
-      Reconstructing the exact combination.
-- [ ] **Short convolution** (`*_sconv`, kernel 4) — causal depthwise conv over the
-      sequence, applied to the attn input, K, V and the MLP input.
-- [ ] **QK-norm** (`q_norm`/`k_norm`) on the per-head projections.
-- [ ] **Attention log-scaling** (`log_scaling_n_floor`, `log_scaling_alpha`).
-- [ ] **Fused experts** — the converter splits `experts.w13_weight` /
-      `experts.w2_weight` into agamemnon's per-expert files.
-- [ ] **µP logit scaling** (÷24), `global_scale`, `use_global_scale`,
-      `shared_expert_sink`.
+- [x] **Native safetensors streaming** — fused experts `w13 [E,2·inter,H]` /
+      `w2 [E,H,inter]` sliced by offset (shapes confirm the layout).
+- [x] **Relative positional attention** — `wr_du [n_heads·d_rel, H]` → per-head
+      relative query `[n_heads, d_rel]`; `rel_logits_proj.proj [d_rel, span]`
+      (span = `sliding_window` for local layers, `rel_extent` for global) gives
+      `bias[h][clamp(pos−t, 0, span−1)]`, added to the QK logit. No RoPE.
+- [x] **Short convolution** — causal depthwise conv `[dim,1,K]` on the attn input,
+      MLP input, **and K and V** (`k_sconv`/`v_sconv`), with streaming state.
+- [x] **QK-norm** (`q_norm`/`k_norm [head_dim]`) — per-head RMSNorm on q/k.
+- [x] **Per-layer KV heads** — 16 (sliding) vs 8 (global), read from the tensors.
+- [x] **MoE** — 258-wide gate (256 routed + 2 shared), sigmoid + bias top-6,
+      `norm_after_topk`, `route_scale`, `global_scale`; **2 shared experts** sliced
+      from fused `shared_w13/shared_w2`, gated by the extra router logits.
+- [x] **Attention log-scaling**, **µP logit scaling**, **tiktoken tokenizer**
+      (`tiktoken/tokenizer.model`), **chat template**.
 
-These will land incrementally; each is isolated behind config so partial
-correctness is testable against the tiny model.
+**Confidence:** the shapes pin down the layout and dimensions exactly. Two things
+still can't be confirmed without the reference or a forward-output comparison and
+may need small corrections: the **ordering** of QK-norm vs K/V short-conv, and
+the exact **shared-expert gating / sink** semantics. Run `aga-run --self-check`
+against a reference logits dump on the server to validate.

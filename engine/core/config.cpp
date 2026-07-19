@@ -68,6 +68,68 @@ ModelConfig ModelConfig::from_json_file(const std::string& path) {
   return c;
 }
 
+ModelConfig ModelConfig::from_hf_config(const std::string& model_dir) {
+  Json top = Json::parse(read_file(model_dir + "/config.json"));
+  // Multimodal checkpoints nest the language model under "text_config".
+  const Json& t = top.contains("text_config") ? top["text_config"] : top;
+  ModelConfig c;
+
+  c.architecture = "inkling";
+  c.name = "inkling";
+  c.hidden_size = t.get_int("hidden_size", 0);
+  c.n_layers = t.get_int("num_hidden_layers", 0);
+  c.n_heads = t.get_int("num_attention_heads", 0);
+  c.n_kv_heads = t.get_int("num_key_value_heads", c.n_heads);
+  c.n_kv_heads_sliding = t.get_int("swa_num_key_value_heads", 0);
+  c.head_dim = t.get_int("head_dim", c.n_heads ? c.hidden_size / c.n_heads : 0);
+  c.vocab_size = t.get_int("vocab_size", 0);
+  c.max_seq_len = t.get_int("model_max_length", t.get_int("max_position_embeddings", 8192));
+  c.rms_norm_eps = t.get_double("rms_norm_eps", 1e-6);
+
+  // MoE
+  c.is_moe = true;
+  c.n_routed_experts = t.get_int("n_routed_experts", t.get_int("num_experts", 0));
+  c.n_active_experts = t.get_int("num_experts_per_tok", 0);
+  c.n_shared_experts = t.get_int("n_shared_experts", 0);
+  c.moe_intermediate = t.get_int("moe_intermediate_size", t.get_int("intermediate_size", 0));
+  c.dense_intermediate = t.get_int("dense_intermediate_size", 0);
+  c.first_k_dense = t.get_int("dense_mlp_idx", 0);
+  c.routed_scaling = t.get_double("route_scale", t.get_double("routed_scaling_factor", 1.0));
+  c.scoring_func = t.get_string("gate_activation", "softmax");
+  c.router_has_bias = t.get_bool("use_gate_bias", c.scoring_func == "sigmoid");
+  c.norm_topk_prob = t.get_bool("norm_after_topk", true);
+  c.fused_experts = true;
+
+  // Hybrid attention + Inkling positional/conv/scaling.
+  c.sliding_window = t.get_int("sliding_window_size", t.get_int("sliding_window", 0));
+  if (t.contains("local_layer_ids") && t["local_layer_ids"].is_array())
+    for (const auto& v : t["local_layer_ids"].items()) c.local_layer_ids.push_back(v.as_int());
+  c.d_rel = t.get_int("d_rel", 0);
+  c.rel_extent = t.get_int("rel_extent", 0);
+  c.positional = c.d_rel > 0 ? "relative" : "rope";
+  c.log_scaling_n_floor = t.get_double("log_scaling_n_floor", 0);
+  c.log_scaling_alpha = t.get_double("log_scaling_alpha", 0);
+  c.logits_mup = t.get_double("logits_mup_width_multiplier", 1.0);
+  c.use_embed_norm = t.get_bool("use_embed_norm", false);
+  c.use_sconv = t.get_bool("use_sconv", false);
+  c.sconv_kernel = t.get_int("sconv_kernel_size", 0);
+  c.use_global_scale = t.get_bool("use_global_scale", false);
+  c.shared_expert_sink = t.get_bool("shared_expert_sink", false);
+
+  // Numerics: native BF16 weights, streamed and dequantized on the fly.
+  c.dtype = DType::BF16;
+  c.weight_dtype = dtype_from_string(t.get_string("torch_dtype", "bf16"));
+  if (c.weight_dtype == DType::Unknown) c.weight_dtype = DType::BF16;
+
+  c.tokenizer = "tiktoken";
+  c.eos_token_id = top.get_int("eos_token_id", t.get_int("eos_token_id", -1));
+  c.bos_token_id = top.get_int("bos_token_id", t.get_int("bos_token_id", -1));
+
+  if (c.head_dim == 0 && c.n_heads > 0) c.head_dim = c.hidden_size / c.n_heads;
+  c.validate();
+  return c;
+}
+
 void ModelConfig::validate() const {
   auto require = [](bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("model config invalid: " + msg);

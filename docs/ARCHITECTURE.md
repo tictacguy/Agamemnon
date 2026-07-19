@@ -31,8 +31,10 @@ working set**, not a loader that tries to hold everything.
 
 ## Memory hierarchy (the core idea)
 
-`ExpertManager` owns the working set. Each expert is one mmap-able file holding
-its `gate`/`up`/`down` matrices. An expert has a *location*:
+`ExpertManager` owns the working set. Experts are read in place from the model's
+native safetensors: all 256 experts of a layer live in two fused tensors
+(`w13` = gate+up, `w2` = down), and an expert is a **byte slice** of those — no
+conversion, no per-expert files. An expert has a *location*:
 
 ```c++
 enum class Location { SSD, RAM, GPU };
@@ -59,7 +61,7 @@ router picks top-k experts for this token
         │
    resident?  ── yes ─▶ touch LRU, return weight refs   (hit)
         │ no
-   mmap the expert file, MADV_WILLNEED, insert at LRU front   (miss / fault)
+   MADV_WILLNEED the expert's slice, mark resident (miss / fault from SSD)
         │
    over capacity?  ─▶ evict least-recently-used unpinned expert (MADV_DONTNEED + unmap)
 ```

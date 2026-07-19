@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,16 +43,43 @@ std::string gen_id(Server& s, const char* prefix) {
          std::to_string(s.counter.fetch_add(1));
 }
 
-// Very small, model-agnostic chat template. If your model needs an exact
-// template for best quality, adjust here (or feed a raw prompt via /v1/completions).
-std::string apply_chat_template(const Json& messages) {
+// Inkling chat template (from chat_template.jinja): role-tagged messages with a
+// leading "thinking effort" system directive, assistant turns closed with an
+// end-of-sampling marker, and a trailing generation prompt. The tiktoken
+// tokenizer maps these special-token strings to their ids.
+std::string effort_string(const Json& body) {
+  static const std::map<std::string, double> kMap = {
+      {"none", 0.0}, {"minimal", 0.1}, {"low", 0.2}, {"medium", 0.7}, {"high", 0.9}, {"max", 0.99}};
+  double num = 0.9;
+  const Json& e = body["reasoning_effort"];
+  if (e.is_string()) { auto it = kMap.find(e.as_string()); if (it != kMap.end()) num = it->second; }
+  else if (e.is_number()) num = e.as_double();
+  if (num < 0) num = 0; if (num > 0.99) num = 0.99;
+  if (num == 0.0) return "0";
+  char b[16]; std::snprintf(b, sizeof(b), "%g", num); return b;
+}
+
+std::string apply_chat_template(const Json& body) {
+  const Json& messages = body["messages"];
+  auto role_token = [](const std::string& r) -> std::string {
+    if (r == "assistant") return "<|message_model|>";
+    if (r == "system") return "<|message_system|>";
+    if (r == "tool") return "<|message_tool|>";
+    return "<|message_user|>";
+  };
+  const std::string effort =
+      "<|message_system|><|content_text|>Thinking effort level: " + effort_string(body) + "<|end_message|>";
+
   std::string out;
+  bool effort_emitted = false;
   for (const auto& m : messages.items()) {
     std::string role = m.get_string("role", "user");
-    std::string content = m.get_string("content", "");
-    out += "<|" + role + "|>\n" + content + "\n";
+    if (!effort_emitted && role != "system") { out += effort; effort_emitted = true; }
+    out += role_token(role) + "<|content_text|>" + m.get_string("content", "") + "<|end_message|>";
+    if (role == "assistant") out += "<|content_model_end_sampling|>";
   }
-  out += "<|assistant|>\n";
+  if (!effort_emitted) out += effort;
+  out += "<|message_model|>";  // generation prompt
   return out;
 }
 
@@ -81,7 +109,7 @@ void handle_chat(Server& s, const HttpRequest& req, ResponseWriter& rw) {
     return;
   }
   const bool stream = body.get_bool("stream", false);
-  std::string prompt = apply_chat_template(body["messages"]);
+  std::string prompt = apply_chat_template(body);
   GenerationOptions opts = parse_options(body);
 
   std::lock_guard<std::mutex> lock(s.infer_mu);

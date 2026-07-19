@@ -102,6 +102,7 @@ def cmd_err(msg):
 
 
 def cmd_panel(title, body):
+    body = body.replace("\\n", "\n")  # honor literal \n passed from the shell
     if _HAVE_RICH:
         console.print(Panel(body, title=title, border_style=STEEL, expand=False))
     else:

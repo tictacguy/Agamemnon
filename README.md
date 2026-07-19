@@ -60,24 +60,22 @@ only ever pays for the sparsity it actually uses.
 
 ## Getting it running
 
-There is one script — a `rich` terminal wizard that paints the model art, checks
-your toolchain, measures your RAM, VRAM and disk, builds the right backend (CUDA
-if it finds a GPU, CPU otherwise), sets up the Python environment, and converts
-Inkling into the engine's format:
+**There is no conversion step.** The engine reads Inkling's native
+`config.json` + `*.safetensors` directly and streams the experts from disk, so
+you point it straight at the HuggingFace checkpoint:
 
 ```bash
 git clone <your-fork-url> agamemnon && cd agamemnon
-./setup.sh
+./setup.sh            # rich wizard: checks tooling, builds, locates Inkling
 ```
 
-If Inkling is already on the server as HuggingFace safetensors, point the wizard
-at it (`AGA_SRC=/path/to/inkling ./setup.sh`) and it converts in place; otherwise
-it pulls `thinkingmachines/Inkling` from the Hub. When it finishes it prints the
-two commands you need — start the server, and curl it. Under the hood:
+The wizard auto-detects an Inkling already in your HuggingFace cache (or pulls
+`thinkingmachines/Inkling` if absent), then prints the command to serve it.
+Under the hood that is simply:
 
 ```bash
-python3 tools/convert_hf.py --src /path/to/inkling --out models/inkling --dtype int4
-./build/aga-serve --model models/inkling --port 8080          # add --device cuda on a GPU box
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+./build/aga-serve --model /path/to/inkling --port 8080     # the HF checkpoint dir, as-is
 ```
 
 and then any OpenAI client works unchanged:
@@ -100,7 +98,7 @@ weights are random), but every code path runs:
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 python3 -m venv .venv && source .venv/bin/activate && pip install numpy
-python3 tools/make_tiny_model.py --out models/tiny --weight-dtype int4
+python3 tools/make_tiny_model.py --out models/tiny    # native config.json + model.safetensors
 ./build/aga-run --model models/tiny --prompt "hello" --max-tokens 32 --stats
 ```
 
@@ -143,11 +141,12 @@ The full tensor-level decode and what's reconstructed vs. done is in
 
 ## Notes
 
-- **Zero external C++ dependencies.** The JSON parser and HTTP server are
-  in-tree, so `setup.sh` really is self-contained.
-- **Quantization:** F32 / F16 / BF16 / FP8 / INT8 / INT4 / NF4, chosen at
-  conversion time to fit your RAM (`int8` ≈ 40 GB active, `int4` ≈ 20 GB).
-- **Tuning knobs:** `AGA_EXPERT_CACHE` (resident experts), `AGA_THREADS`,
+- **No conversion, no custom format.** The engine reads native safetensors and
+  `config.json` directly; a fused expert tensor (`[256, …]`) is sliced by offset,
+  never copied or split. BF16 is dequantized on the fly in the kernels.
+- **Zero external C++ dependencies.** The JSON parser, safetensors reader and
+  HTTP server are all in-tree, so `setup.sh` really is self-contained.
+- **Tuning knobs:** `AGA_EXPERT_CACHE` (resident expert slices), `AGA_THREADS`,
   `AGA_LOG_LEVEL=debug`.
 
 ## License

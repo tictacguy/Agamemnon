@@ -1,8 +1,9 @@
-// model.hpp — MoE transformer weights + forward pass.
+// model.hpp — MoE transformer that reads a model's NATIVE safetensors directly.
 //
-// Model is read-only shared state (weights, config, expert manager). Per-request
-// mutable state (KV cache, position, scratch) lives in SequenceState so many
-// sequences can be decoded concurrently against one Model.
+// No conversion step: weights are read in place from the .safetensors shards
+// (dense/attention/router kept resident; the 256 experts per layer streamed by
+// slice through ExpertManager). Reuses the CPU/CUDA kernels, which dequantize
+// bf16 on the fly. Per-request state (KV cache, position) lives in SequenceState.
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -11,15 +12,13 @@
 
 #include "aga/config.hpp"
 #include "aga/expert_manager.hpp"
-#include "aga/weights_io.hpp"
+#include "aga/safetensors.hpp"
 
 namespace aga {
 
-// Per-sequence decoding state.
 class SequenceState {
  public:
   SequenceState(const ModelConfig& cfg, int64_t max_context);
-
   int64_t position() const { return pos_; }
   void reset() { pos_ = 0; }
   int64_t max_context() const { return max_ctx_; }
@@ -29,32 +28,27 @@ class SequenceState {
   const ModelConfig* cfg_;
   int64_t max_ctx_;
   int64_t pos_ = 0;
-
-  // KV cache: per layer, [max_ctx * kv_dim] contiguous.
-  std::vector<std::vector<float>> k_cache_;
+  std::vector<std::vector<float>> k_cache_;  // per layer, [max_ctx * kv_dim(layer)]
   std::vector<std::vector<float>> v_cache_;
-
-  // Reusable scratch for one forward step.
-  std::vector<float> x_, xb_, xb2_, q_, k_, v_, att_, moe_, ffn_g_, ffn_u_;
-  std::vector<float> router_logits_;
+  std::vector<int64_t> kv_dims_;             // kv_dim of each layer
+  std::vector<float> x_, xb_, xb2_, q_, k_, v_, att_, moe_, ffn_g_, ffn_u_, router_logits_;
+  std::vector<float> rel_q_;  // relative-attention query [n_heads * d_rel]
+  // Short-conv history: per layer, (K-1) recent inputs (oldest first) for the
+  // attn-input, MLP-input, K and V conv sites. Empty unless use_sconv.
+  std::vector<std::vector<float>> conv_attn_, conv_mlp_, conv_k_, conv_v_;
 };
 
 class Model {
  public:
-  // Loads a model from a directory produced by the converter (contains
-  // model.json + weights/). Throws std::runtime_error on failure.
+  // Loads Inkling (or any compatible model) straight from its HF directory:
+  // config.json + *.safetensors. Throws std::runtime_error on failure.
   static std::unique_ptr<Model> load(const std::string& model_dir);
 
   const ModelConfig& config() const { return cfg_; }
   ExpertManager& experts() { return *experts_; }
+  const SafeTensors& tensors() const { return st_; }
 
-  // Runs one decode step for `token` at the sequence's current position and
-  // writes vocab_size logits into `logits`. Advances the sequence position.
   void forward(SequenceState& seq, int64_t token, float* logits);
-
-  // Predictive prefetch hook: given the router's current top-k experts for this
-  // layer, warm the experts likely needed next. Called internally; exposed for
-  // benchmarking.
   void set_prefetch_enabled(bool on) { prefetch_enabled_ = on; }
 
  private:
@@ -63,19 +57,17 @@ class Model {
   void moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, float* out);
   void dense_ffn(int64_t layer, const float* h_norm, float* out);
 
-  const WeightRef& req(const TensorFile& f, const char* name, int64_t layer) const;
+  WeightRef stw(const std::string& name) const;        // required tensor -> WeightRef
+  WeightRef attn_w(int64_t layer, const char* which) const;  // q/k/v/o with name fallback
+  std::string layer_name(int64_t layer, const char* suffix) const;
 
   ModelConfig cfg_;
   std::string dir_;
-
-  TensorFile model_file_;                 // embed_tokens, final_norm, lm_head
-  std::vector<TensorFile> layer_files_;   // per-layer attention/norm/router/shared
+  SafeTensors st_;
   std::unique_ptr<ExpertManager> experts_;
 
-  const WeightRef* embed_ = nullptr;
-  const WeightRef* final_norm_ = nullptr;
-  const WeightRef* lm_head_ = nullptr;    // may alias embed_ if tied
-
+  std::string embed_name_, lm_head_name_, final_norm_name_, embed_norm_name_;
+  bool tied_lm_head_ = false;
   bool prefetch_enabled_ = true;
 };
 
