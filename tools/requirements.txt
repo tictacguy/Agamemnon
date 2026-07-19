@@ -1,0 +1,11 @@
+# Conversion-time dependencies only. The agamemnon C++ engine needs NONE of these.
+numpy>=1.24
+# setup.sh terminal UI (hero image + styled steps):
+rich>=13.0
+rich-pixels>=3.0
+pillow>=10.0
+# Only required by convert_hf.py (reading HuggingFace safetensors checkpoints):
+torch>=2.1
+safetensors>=0.4
+# Only required if setup.sh downloads a model from the Hub:
+huggingface_hub>=0.23

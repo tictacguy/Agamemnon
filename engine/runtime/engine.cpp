@@ -1,0 +1,69 @@
+#include "aga/engine.hpp"
+
+#include <stdexcept>
+
+#include "aga/device.hpp"
+#include "aga/log.hpp"
+#include "aga/model.hpp"
+
+namespace aga {
+
+// ---------------------------------------------------------------------------
+// CPU engine: wraps Model + a single SequenceState.
+// ---------------------------------------------------------------------------
+namespace {
+class CpuEngine : public InferenceEngine {
+ public:
+  explicit CpuEngine(std::unique_ptr<Model> m) : model_(std::move(m)) {}
+
+  const ModelConfig& config() const override { return model_->config(); }
+  void reset(int64_t max_ctx) override {
+    seq_ = std::make_unique<SequenceState>(model_->config(), max_ctx);
+  }
+  void forward(int64_t token, float* logits) override {
+    if (!seq_) reset(model_->config().max_seq_len);
+    model_->forward(*seq_, token, logits);
+  }
+  int64_t position() const override { return seq_ ? seq_->position() : 0; }
+  int64_t max_context() const override { return seq_ ? seq_->max_context() : 0; }
+  ExpertManagerStats expert_stats() const override { return model_->experts().stats(); }
+  const char* device() const override { return "cpu"; }
+
+ private:
+  std::unique_ptr<Model> model_;
+  std::unique_ptr<SequenceState> seq_;
+};
+}  // namespace
+
+// Provided by engine/cuda/cuda_engine.cu when built with -DAGA_CUDA.
+#if defined(AGA_HAVE_CUDA)
+std::unique_ptr<InferenceEngine> make_cuda_engine(const std::string& model_dir);
+#endif
+
+std::unique_ptr<InferenceEngine> InferenceEngine::load(const std::string& model_dir,
+                                                       const std::string& device) {
+  std::string want = device;
+#if defined(AGA_HAVE_CUDA)
+  const bool cuda_built = true;
+#else
+  const bool cuda_built = false;
+#endif
+  bool gpu_present = detect_topology().has_cuda();
+
+  if (want == "auto") want = (cuda_built && gpu_present) ? "cuda" : "cpu";
+
+  if (want == "cuda") {
+#if defined(AGA_HAVE_CUDA)
+    if (!gpu_present) throw std::runtime_error("device=cuda requested but no GPU detected");
+    AGA_INFO("engine: CUDA backend");
+    return make_cuda_engine(model_dir);
+#else
+    throw std::runtime_error("device=cuda requested but binary was built without -DAGA_CUDA");
+#endif
+  }
+
+  AGA_INFO("engine: CPU backend");
+  return std::make_unique<CpuEngine>(Model::load(model_dir));
+}
+
+}  // namespace aga

@@ -1,0 +1,76 @@
+# Roadmap
+
+The design target is a production inference engine for enormous sparse models
+that runs on everything from a 12 GB / 250 GB workstation to an 8×H100 / B200
+cluster. It is being built in milestones so each stage is usable on its own.
+
+## V1 — CPU runtime ✅ (done)
+
+- [x] C++20 core: tensor, dtype, in-tree JSON, mmap loader, config abstraction
+- [x] Expert-sharded on-disk format + zero-copy `TensorFile` reader
+- [x] Reference CPU kernels: GEMV, RMSNorm, RoPE, softmax, SwiGLU, with fused dequant
+- [x] Native quantization: F32/F16/BF16/FP8/INT8/INT4/NF4
+- [x] MoE transformer forward: GQA attention, top-k routing, shared experts, dense layers
+- [x] `ExpertManager`: GPU/RAM/SSD tiering, LRU eviction, pinning, predictive prefetch
+- [x] Byte-level BPE tokenizer (+ byte fallback), sampler (temp/top-k/top-p/repeat)
+- [x] OpenAI-compatible server (`/v1/chat/completions` streaming + non-streaming)
+- [x] `convert_hf.py` (streaming safetensors → agamemnon), `setup.sh` wizard
+
+## Inkling reconstruction (in progress)
+
+Inkling ships no modeling code, so its non-standard ops are being rebuilt from
+the config + tensor names (see [INKLING.md](INKLING.md)):
+
+- [x] Config decode, layer schedule (dense 0–1, MoE 2–65), sliding/global,
+      sigmoid routing + selection bias + shared experts, chat template.
+- [x] `rich` + `rich-pixels` setup wizard (renders the model art in-terminal).
+- [ ] Relative positional attention (`wr_du` + `rel_logits_proj`).
+- [ ] Short convolutions (`*_sconv`), QK-norm, attention log-scaling, µP scaling.
+- [ ] Converter for Inkling's real layout (fused experts → per-expert files).
+- [ ] tiktoken tokenizer loader (o200k-style, ~201k vocab).
+- [ ] Vision / audio input (text-only served first).
+
+## V2 — CUDA backend
+
+- [x] Device-resident forward: activations + KV cache on GPU (`engine/cuda/`)
+- [x] VRAM expert cache (fp16 LRU) staged above the RAM/SSD tiers
+- [x] On-device dequant (F32/F16/BF16/INT8/INT4/NF4 → fp16) + fp16 GEMV kernels
+- [x] GPU RMSNorm / RoPE / attention / SwiGLU; sigmoid+bias routing
+- [x] `--self-check`: numerically validate CUDA against CPU on the GPU host
+- [ ] Replace custom GEMV with cuBLAS / CUTLASS Tensor-Core GEMMs (INT4/FP8)
+- [ ] Grouped top-k on the GPU path (CPU path already has it)
+- [ ] Overlap: compute stream + weight-copy stream + NVMe prefetch thread
+- [ ] Keep embed/lm_head quantized in VRAM to fit tighter GPUs
+
+## V3 — Expert paging & throughput
+
+- [ ] VRAM expert cache with its own LRU (distinct from the RAM tier)
+- [ ] Async NVMe reader (io_uring / O_DIRECT) feeding the prefetch pipeline
+- [ ] Popularity-driven auto-pinning tuned online
+- [ ] Continuous batching (multiple sequences per step, à la vLLM)
+- [ ] PagedAttention-style KV cache
+
+## V4 — Multi-GPU & multi-node
+
+- [ ] Expert parallelism across GPUs (router scatter/gather)
+- [ ] Tensor parallelism for wide dense matrices
+- [ ] Pipeline parallelism across layers
+- [ ] NCCL / InfiniBand / NVLink collectives (`collective::*` interface exists)
+- [ ] Placement plan auto-derived from detected topology (skeleton exists)
+
+## Backlog / research
+
+- Speculative decoding; draft-model integration
+- Compression-aware loading (decompress on the copy path)
+- Expert routing analytics + prefetch prediction from learned patterns
+- Exact per-model chat templates loaded from `tokenizer_config.json`
+- Correctness harness comparing logits against a reference implementation
+
+## Known limitations today
+
+- CPU forward is correctness-first; large models are slow without the CUDA backend.
+- The chat template is a simple generic one — set the model's exact template for
+  best quality (see `apply_chat_template` in `engine/server/main.cpp`).
+- Tokenizer pre-tokenization is GPT-2-style; exotic unicode segmentation may
+  differ from a model's reference tokenizer.
+- Decode requests are serialized (one CPU thread pool); no batching yet.

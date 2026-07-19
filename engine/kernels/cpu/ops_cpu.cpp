@@ -1,0 +1,298 @@
+// ops_cpu.cpp — reference CPU implementation of the runtime kernels.
+//
+// Correctness-first, but row-parallel and with fused dequant+dot so a quantized
+// expert is never fully expanded in memory. The CUDA backend mirrors these
+// semantics (see engine/kernels/cuda/).
+#include "aga/ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <vector>
+
+#include "aga/threadpool.hpp"
+
+namespace aga {
+
+// ---------------------------------------------------------------------------
+// Scalar dtype decoders
+// ---------------------------------------------------------------------------
+float f16_to_f32(uint16_t h) {
+  uint32_t sign = (h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1F;
+  uint32_t mant = h & 0x3FF;
+  uint32_t bits;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      // subnormal: normalize
+      exp = 127 - 15 + 1;
+      while ((mant & 0x400) == 0) { mant <<= 1; exp--; }
+      mant &= 0x3FF;
+      bits = sign | (exp << 23) | (mant << 13);
+    }
+  } else if (exp == 0x1F) {
+    bits = sign | 0x7F800000u | (mant << 13);  // inf/nan
+  } else {
+    bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+float bf16_to_f32(uint16_t b) {
+  uint32_t bits = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+float f8_e4m3_to_f32(uint8_t v) {
+  uint32_t sign = (v & 0x80u) << 24;
+  uint32_t exp = (v >> 3) & 0x0F;
+  uint32_t mant = v & 0x07;
+  uint32_t bits;
+  if (exp == 0) {
+    if (mant == 0) { bits = sign; }
+    else {
+      int e = -6;
+      while ((mant & 0x08) == 0) { mant <<= 1; e--; }
+      mant &= 0x07;
+      bits = sign | static_cast<uint32_t>((e + 127)) << 23 | (mant << 20);
+    }
+  } else if (exp == 0x0F && mant == 0x07) {
+    bits = sign | 0x7F800000u;  // treat as inf (E4M3 has no inf; nan pattern)
+  } else {
+    bits = sign | ((exp - 7 + 127) << 23) | (mant << 20);
+  }
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+// NF4 code -> normalized float (QLoRA lookup table).
+static const float kNF4[16] = {
+    -1.0f,          -0.6961928f,   -0.5250730f,   -0.3949175f,
+    -0.2844416f,    -0.1848922f,   -0.0910038f,    0.0f,
+     0.0795803f,     0.1609302f,    0.2461123f,    0.3379152f,
+     0.4407098f,     0.5626170f,    0.7229568f,    1.0f};
+
+// ---------------------------------------------------------------------------
+// Fused dequant + dot: returns dot(W.row(r), x)
+// ---------------------------------------------------------------------------
+static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
+  const int64_t cols = W.cols;
+  double acc = 0.0;
+  switch (W.dtype) {
+    case DType::F32: {
+      const float* w = reinterpret_cast<const float*>(W.data) + r * cols;
+      for (int64_t k = 0; k < cols; ++k) acc += static_cast<double>(w[k]) * x[k];
+      break;
+    }
+    case DType::F16: {
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      for (int64_t k = 0; k < cols; ++k) acc += f16_to_f32(w[k]) * x[k];
+      break;
+    }
+    case DType::BF16: {
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      for (int64_t k = 0; k < cols; ++k) acc += bf16_to_f32(w[k]) * x[k];
+      break;
+    }
+    case DType::F8_E4M3: {
+      const uint8_t* w = W.data + r * cols;
+      for (int64_t k = 0; k < cols; ++k) acc += f8_e4m3_to_f32(w[k]) * x[k];
+      break;
+    }
+    case DType::I8: {
+      const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + r * cols;
+      const float scale = W.scales ? W.scales[r] : 1.0f;
+      for (int64_t k = 0; k < cols; ++k) acc += (static_cast<float>(w[k]) * scale) * x[k];
+      break;
+    }
+    case DType::I4:
+    case DType::NF4: {
+      // Two 4-bit codes per byte: element 2k in low nibble, 2k+1 in high nibble.
+      const uint8_t* w = W.data + r * ((cols + 1) / 2);
+      const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
+      const int64_t n_groups = (cols + gs - 1) / gs;
+      const float* scales = W.scales ? W.scales + r * n_groups : nullptr;
+      const float* zeros = W.zeros ? W.zeros + r * n_groups : nullptr;
+      for (int64_t k = 0; k < cols; ++k) {
+        uint8_t byte = w[k >> 1];
+        uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0x0F);
+        const int g = static_cast<int>(k / gs);
+        const float scale = scales ? scales[g] : 1.0f;
+        float val;
+        if (W.dtype == DType::NF4) {
+          val = kNF4[code] * scale;
+        } else {
+          const float zp = zeros ? zeros[g] : 0.0f;
+          val = (static_cast<float>(code) - zp) * scale;
+        }
+        acc += val * x[k];
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return static_cast<float>(acc);
+}
+
+// ---------------------------------------------------------------------------
+// linear
+// ---------------------------------------------------------------------------
+void linear_bias(const WeightRef& W, const float* x, const float* bias, float* y) {
+  parallel_for(static_cast<size_t>(W.rows), [&](size_t begin, size_t end) {
+    for (size_t r = begin; r < end; ++r) {
+      float v = row_dot(W, static_cast<int64_t>(r), x);
+      if (bias) v += bias[r];
+      y[r] = v;
+    }
+  });
+}
+
+void linear(const WeightRef& W, const float* x, float* y) {
+  linear_bias(W, x, nullptr, y);
+}
+
+void dequant_row(const WeightRef& W, int64_t r, float* out) {
+  const int64_t cols = W.cols;
+  switch (W.dtype) {
+    case DType::F32: {
+      const float* w = reinterpret_cast<const float*>(W.data) + r * cols;
+      std::memcpy(out, w, sizeof(float) * cols);
+      break;
+    }
+    case DType::F16: {
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      for (int64_t k = 0; k < cols; ++k) out[k] = f16_to_f32(w[k]);
+      break;
+    }
+    case DType::BF16: {
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      for (int64_t k = 0; k < cols; ++k) out[k] = bf16_to_f32(w[k]);
+      break;
+    }
+    case DType::F8_E4M3: {
+      const uint8_t* w = W.data + r * cols;
+      for (int64_t k = 0; k < cols; ++k) out[k] = f8_e4m3_to_f32(w[k]);
+      break;
+    }
+    case DType::I8: {
+      const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + r * cols;
+      const float scale = W.scales ? W.scales[r] : 1.0f;
+      for (int64_t k = 0; k < cols; ++k) out[k] = static_cast<float>(w[k]) * scale;
+      break;
+    }
+    case DType::I4:
+    case DType::NF4: {
+      const uint8_t* w = W.data + r * ((cols + 1) / 2);
+      const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
+      const int64_t n_groups = (cols + gs - 1) / gs;
+      const float* scales = W.scales ? W.scales + r * n_groups : nullptr;
+      const float* zeros = W.zeros ? W.zeros + r * n_groups : nullptr;
+      for (int64_t k = 0; k < cols; ++k) {
+        uint8_t byte = w[k >> 1];
+        uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0x0F);
+        const int g = static_cast<int>(k / gs);
+        const float scale = scales ? scales[g] : 1.0f;
+        if (W.dtype == DType::NF4) {
+          out[k] = kNF4[code] * scale;
+        } else {
+          const float zp = zeros ? zeros[g] : 0.0f;
+          out[k] = (static_cast<float>(code) - zp) * scale;
+        }
+      }
+      break;
+    }
+    default:
+      for (int64_t k = 0; k < cols; ++k) out[k] = 0.0f;
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// norms / activations
+// ---------------------------------------------------------------------------
+void rmsnorm(float* out, const float* x, const float* weight, int64_t dim, double eps) {
+  double ss = 0.0;
+  for (int64_t i = 0; i < dim; ++i) ss += static_cast<double>(x[i]) * x[i];
+  const float inv = static_cast<float>(1.0 / std::sqrt(ss / dim + eps));
+  for (int64_t i = 0; i < dim; ++i) out[i] = x[i] * inv * weight[i];
+}
+
+void softmax(float* x, int64_t n) {
+  if (n <= 0) return;
+  float mx = x[0];
+  for (int64_t i = 1; i < n; ++i) mx = std::max(mx, x[i]);
+  double sum = 0.0;
+  for (int64_t i = 0; i < n; ++i) { x[i] = std::exp(x[i] - mx); sum += x[i]; }
+  const float inv = static_cast<float>(1.0 / sum);
+  for (int64_t i = 0; i < n; ++i) x[i] *= inv;
+}
+
+static inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
+
+void swiglu_ffn(const WeightRef& gate, const WeightRef& up, const WeightRef& down,
+                const float* x, float* out, float scale,
+                float* tmp_gate, float* tmp_up) {
+  const int64_t inter = gate.rows;
+  // gate/up projections in parallel over their shared row space.
+  parallel_for(static_cast<size_t>(inter), [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      float g = row_dot(gate, static_cast<int64_t>(i), x);
+      float u = row_dot(up, static_cast<int64_t>(i), x);
+      tmp_gate[i] = silu(g) * u;
+    }
+  });
+  (void)tmp_up;
+  // down projection: out[j] += scale * sum_i down[j,i] * h[i]
+  parallel_for(static_cast<size_t>(down.rows), [&](size_t begin, size_t end) {
+    for (size_t j = begin; j < end; ++j) {
+      float v = row_dot(down, static_cast<int64_t>(j), tmp_gate);
+      out[j] += scale * v;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// RoPE
+// ---------------------------------------------------------------------------
+void rope_apply(float* vec, int64_t n_heads, int64_t head_dim, int64_t pos, double theta) {
+  const int64_t half = head_dim / 2;
+  for (int64_t h = 0; h < n_heads; ++h) {
+    float* v = vec + h * head_dim;
+    for (int64_t i = 0; i < half; ++i) {
+      double freq = 1.0 / std::pow(theta, (2.0 * i) / head_dim);
+      double angle = pos * freq;
+      float c = static_cast<float>(std::cos(angle));
+      float s = static_cast<float>(std::sin(angle));
+      float x0 = v[i];
+      float x1 = v[i + half];
+      v[i]        = x0 * c - x1 * s;
+      v[i + half] = x0 * s + x1 * c;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// elementwise
+// ---------------------------------------------------------------------------
+void add_inplace(float* a, const float* b, int64_t n) {
+  for (int64_t i = 0; i < n; ++i) a[i] += b[i];
+}
+void scale_inplace(float* a, float s, int64_t n) {
+  for (int64_t i = 0; i < n; ++i) a[i] *= s;
+}
+float dot(const float* a, const float* b, int64_t n) {
+  double acc = 0.0;
+  for (int64_t i = 0; i < n; ++i) acc += static_cast<double>(a[i]) * b[i];
+  return static_cast<float>(acc);
+}
+
+}  // namespace aga

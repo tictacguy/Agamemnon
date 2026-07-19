@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""ui.py — terminal UI for the agamemnon setup wizard (rich + rich-pixels).
+
+Renders assets/agamemnon.jpg as Unicode half-block "pixels" (▀/▄ + ANSI color)
+plus styled banners, step headers and status lines. setup.sh shells out to the
+subcommands here; if rich / rich-pixels / Pillow are missing it degrades to plain
+text so the wizard still runs.
+
+Subcommands:
+    splash                      hero image + title card
+    step   "1/6" "Title"        section header
+    ok     "message"            success line
+    warn   "message"            warning line
+    err    "message"            error line
+    panel  "title" "body"       framed panel
+    done   "OUT_DIR" "PORT"     final "how to run" card
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IMAGE = os.path.join(ROOT, "assets", "agamemnon.jpg")
+
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.rule import Rule
+    from rich.text import Text
+    from rich.align import Align
+    _HAVE_RICH = True
+    console = Console()
+except Exception:  # rich not installed -> plain fallback
+    _HAVE_RICH = False
+    console = None
+
+GOLD = "#d9b25a"
+STEEL = "#8aa0b4"
+
+
+# --------------------------------------------------------------------------
+def _render_image(width=64):
+    """Return a rich renderable of the hero image, or None if unavailable."""
+    try:
+        from rich_pixels import Pixels
+        from PIL import Image
+    except Exception:
+        return None
+    if not os.path.exists(IMAGE):
+        return None
+    img = Image.open(IMAGE).convert("RGB")
+    w, h = img.size
+    # Half-block rendering packs 2 vertical pixels per character row, so a
+    # width×(width*h/w) image displays with the correct aspect ratio.
+    target_h = max(1, int(width * h / w))
+    img = img.resize((width, target_h))
+    return Pixels.from_image(img)
+
+
+def cmd_splash():
+    if not _HAVE_RICH:
+        print("\n  A G A M E M N O N\n  a runtime for enormous sparse (MoE) models — built for Inkling\n")
+        return
+    cols = console.size.width
+    art = _render_image(width=min(72, max(40, cols - 8)))
+    console.print()
+    if art is not None:
+        console.print(Align.center(art))
+    title = Text()
+    title.append("A G A M E M N O N\n", style=f"bold {GOLD}")
+    title.append("run Inkling — 975B params, 41B active — on a server you can afford",
+                 style=f"italic {STEEL}")
+    console.print(Align.center(title))
+    console.print()
+
+
+def cmd_step(num, title):
+    if not _HAVE_RICH:
+        print(f"\n==> [{num}] {title}")
+        return
+    console.print()
+    console.print(Rule(Text(f" {num}  {title} ", style=f"bold {GOLD}"), style=GOLD))
+
+
+def cmd_ok(msg):
+    if _HAVE_RICH:
+        console.print(f"  [green]✓[/green] {msg}")
+    else:
+        print(f"  ok: {msg}")
+
+
+def cmd_warn(msg):
+    if _HAVE_RICH:
+        console.print(f"  [yellow]![/yellow] {msg}")
+    else:
+        print(f"  ! {msg}")
+
+
+def cmd_err(msg):
+    if _HAVE_RICH:
+        console.print(f"  [red]✗[/red] {msg}")
+    else:
+        print(f"  x: {msg}", file=sys.stderr)
+
+
+def cmd_panel(title, body):
+    if _HAVE_RICH:
+        console.print(Panel(body, title=title, border_style=STEEL, expand=False))
+    else:
+        print(f"\n[{title}]\n{body}\n")
+
+
+def cmd_done(out_dir, port):
+    body = (
+        f"[bold]Start the server[/bold]\n"
+        f"  ./build/aga-serve --model {out_dir} --port {port}\n\n"
+        f"[bold]Query it[/bold]\n"
+        f"  curl http://localhost:{port}/v1/chat/completions \\\n"
+        f"    -H 'Content-Type: application/json' \\\n"
+        f"    -d '{{\"model\":\"{os.path.basename(out_dir)}\",\"messages\":"
+        f"[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'\n\n"
+        f"[bold]One-shot generate[/bold]\n"
+        f"  ./build/aga-run --model {out_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"
+    )
+    if _HAVE_RICH:
+        console.print()
+        console.print(Panel(body, title="[green]agamemnon is ready[/green]",
+                            border_style="green", expand=False))
+    else:
+        print("\nagamemnon is ready.\n" + body.replace("[bold]", "").replace("[/bold]", ""))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        cmd_splash(); return
+    cmd, rest = args[0], args[1:]
+    fns = {
+        "splash": lambda: cmd_splash(),
+        "step": lambda: cmd_step(rest[0], rest[1]),
+        "ok": lambda: cmd_ok(rest[0]),
+        "warn": lambda: cmd_warn(rest[0]),
+        "err": lambda: cmd_err(rest[0]),
+        "panel": lambda: cmd_panel(rest[0], rest[1]),
+        "done": lambda: cmd_done(rest[0], rest[1]),
+    }
+    fn = fns.get(cmd)
+    if fn is None:
+        print(f"unknown ui command: {cmd}", file=sys.stderr); sys.exit(2)
+    fn()
+
+
+if __name__ == "__main__":
+    main()

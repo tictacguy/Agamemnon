@@ -1,0 +1,32 @@
+# Build
+build/
+build-*/
+cmake-build-*/
+*.o
+*.obj
+*.so
+*.dylib
+*.a
+
+# Models & weights
+models/
+weights/
+Inkling/
+hf_download/
+*.bin
+*.safetensors
+*.gguf
+!tools/**/*.bin
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+compile_commands.json
