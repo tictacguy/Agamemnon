@@ -308,7 +308,10 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
   std::copy(seq.k_.begin(), seq.k_.begin() + kv_dim, krow);
   std::copy(seq.v_.begin(), seq.v_.begin() + kv_dim, vrow);
 
-  float scale = 1.0f / std::sqrt((float)head_dim);
+  // Inkling scales by 1/head_dim (not 1/sqrt): QK-norm makes q,k unit-RMS so the
+  // dot grows ~head_dim, and 1/head_dim normalizes it. Using 1/sqrt saturates
+  // the softmax and collapses attention.
+  float scale = 1.0f / (float)head_dim;
   const int64_t start = cfg.layer_is_sliding(layer)
                             ? std::max<int64_t>(0, pos - cfg.sliding_window + 1) : 0;
   const int64_t T = pos + 1;
@@ -327,7 +330,7 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
       for (int64_t t = start; t < T; ++t) {
         const float* k = seq.k_cache_[layer].data() + t * kv_dim + kvh * head_dim;
         float s = dot(q, k, head_dim) * scale;
-        if (relh) s += relh[std::min<int64_t>(pos - t, span - 1)];  // relative bias
+        if (relh) { int64_t d = pos - t; if (d < span) s += relh[d]; }  // relative bias, 0 beyond rel_extent
         else if (pos_mode == "alibi") s += slope * (float)(-(pos - t));
         scores[t] = s;
       }
@@ -352,61 +355,61 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   const ModelConfig& cfg = cfg_;
   const int64_t n_exp = cfg.n_routed_experts, k = cfg.n_active_experts;
 
-  const int64_t n_gate = n_exp + cfg.n_shared_experts;  // gate emits routed + shared
+  const int64_t n_shared = cfg.n_shared_experts;
   float* logits = seq.router_logits_.data();
-  linear(stw(layer_name(layer, "mlp.gate.weight")), h_norm, logits);
+  linear(stw(layer_name(layer, "mlp.gate.weight")), h_norm, logits);  // n_exp + n_shared raw logits
 
-  // µP global scale on the router logits (Inkling use_global_scale).
-  std::string gsname = layer_name(layer, "mlp.gate.global_scale");
-  if (cfg.use_global_scale && st_.has(gsname)) {
-    float gs = 1.0f; dequant_row(stw(gsname), 0, &gs);
-    for (int64_t e = 0; e < n_gate; ++e) logits[e] *= gs;
-  }
+  float gscale = 1.0f;
+  { std::string gsn = layer_name(layer, "mlp.gate.global_scale");
+    if (cfg.use_global_scale && st_.has(gsn)) dequant_row(stw(gsn), 0, &gscale); }
 
-  std::vector<float> gate(n_exp), sel(n_exp);
-  if (cfg.scoring_func == "sigmoid") {
-    for (int64_t e = 0; e < n_exp; ++e) gate[e] = 1.0f / (1.0f + std::exp(-logits[e]));
-  } else {
-    for (int64_t e = 0; e < n_exp; ++e) gate[e] = logits[e];
-    softmax(gate.data(), n_exp);
-  }
-  sel = gate;
-  {
-    std::string bname = layer_name(layer, "mlp.gate.bias");
-    if (cfg.router_has_bias && st_.has(bname)) {
-      std::vector<float> bias; dequant_1d(stw(bname), bias);
+  // Selection scores: sigmoid(routed logit) + aux-loss-free correction bias.
+  std::vector<float> sel(n_exp);
+  for (int64_t e = 0; e < n_exp; ++e) sel[e] = 1.0f / (1.0f + std::exp(-logits[e]));
+  { std::string bn = layer_name(layer, "mlp.gate.bias");
+    if (cfg.router_has_bias && st_.has(bn)) {
+      std::vector<float> bias; dequant_1d(stw(bn), bias);
       for (int64_t e = 0; e < n_exp && e < (int64_t)bias.size(); ++e) sel[e] += bias[e];
-    }
-  }
-
+    } }
   std::vector<int64_t> idx(n_exp);
   for (int64_t i = 0; i < n_exp; ++i) idx[i] = i;
   std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
                     [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
   idx.resize(k);
 
-  float wsum = 0.0f; for (int64_t e : idx) wsum += gate[e];
-  const float norm = (cfg.norm_topk_prob && wsum > 0) ? 1.0f / wsum : 1.0f;
+  // Combining weights (Inkling): softmax over logsigmoid of the RAW logits of the
+  // selected routed experts + the shared experts, times route_scale * global_scale.
+  auto logsig = [](float x) { return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x)); };
+  const int64_t kt = k + n_shared;
+  std::vector<float> lp;
+  lp.reserve(kt);
+  for (int64_t e : idx) lp.push_back(logsig(logits[e]));
+  for (int64_t j = 0; j < n_shared; ++j) lp.push_back(logsig(logits[n_exp + j]));
+  float mx = *std::max_element(lp.begin(), lp.end());
+  double Z = 0.0; for (float v : lp) Z += std::exp(v - mx);
+  const float sc = (float)cfg.routed_scaling * gscale;
+  std::vector<float> wts(kt);
+  for (int64_t i = 0; i < kt; ++i) wts[i] = (float)(std::exp(lp[i] - mx) / Z) * sc;
 
   // Gather the active experts (routed top-k + always-on shared) and run them all
   // in two big parallel regions (see moe_experts) instead of per-expert regions.
   std::vector<WeightRef> g_w, u_w, d_w;
   std::vector<float> w_w;
-  g_w.reserve(k + cfg.n_shared_experts);
-  for (int64_t e : idx) {
-    ExpertHandle h = experts_->acquire(layer, e);
+  g_w.reserve(kt);
+  for (int64_t i = 0; i < k; ++i) {
+    ExpertHandle h = experts_->acquire(layer, idx[i]);
     if (!h.valid()) throw std::runtime_error("expert acquire failed");
     g_w.push_back(h.gate); u_w.push_back(h.up); d_w.push_back(h.down);
-    w_w.push_back(gate[e] * norm * (float)cfg.routed_scaling);
+    w_w.push_back(wts[i]);
   }
   std::string sw13n = layer_name(layer, "mlp.shared_experts.shared_w13_weight");
   std::string sw2n = layer_name(layer, "mlp.shared_experts.shared_w2_weight");
-  if (cfg.n_shared_experts > 0 && st_.has(sw13n) && st_.has(sw2n)) {
-    for (int64_t j = 0; j < cfg.n_shared_experts; ++j) {
+  if (n_shared > 0 && st_.has(sw13n) && st_.has(sw2n)) {
+    for (int64_t j = 0; j < n_shared; ++j) {
       ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, cfg.moe_intermediate, cfg.hidden_size);
       if (!sh.valid()) break;
       g_w.push_back(sh.gate); u_w.push_back(sh.up); d_w.push_back(sh.down);
-      w_w.push_back(cfg.shared_expert_sink ? 1.0f / (1.0f + std::exp(-logits[n_exp + j])) : 1.0f);
+      w_w.push_back(wts[k + j]);
     }
   }
   moe_experts(g_w.data(), u_w.data(), d_w.data(), w_w.data(), (int)g_w.size(), h_norm, out,
@@ -443,23 +446,25 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     dequant_norm(stw(layer_name(l, "attn_norm.weight")), anorm);
     dequant_norm(stw(layer_name(l, "mlp_norm.weight")), mnorm);
 
+    // Attention branch: norm -> attn -> sconv(on the OUTPUT) -> residual add.
     rmsnorm(seq.xb_.data(), seq.x_.data(), anorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
+    attention(seq, l, seq.xb_.data(), seq.xb2_.data());
     if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "attn_sconv.weight"))) {
       sconv_apply(seq.conv_attn_[l], sK, cfg.hidden_size, stw(layer_name(l, "attn_sconv.weight")),
-                  seq.xb_.data(), ctmp.data());
-      std::copy(ctmp.begin(), ctmp.end(), seq.xb_.begin());
+                  seq.xb2_.data(), ctmp.data());
+      std::copy(ctmp.begin(), ctmp.end(), seq.xb2_.begin());
     }
-    attention(seq, l, seq.xb_.data(), seq.xb2_.data());
     add_inplace(seq.x_.data(), seq.xb2_.data(), cfg.hidden_size);
 
+    // MLP/MoE branch: norm -> ffn -> sconv(on the OUTPUT) -> residual add.
     rmsnorm(seq.xb_.data(), seq.x_.data(), mnorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
-    if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "mlp_sconv.weight"))) {
-      sconv_apply(seq.conv_mlp_[l], sK, cfg.hidden_size, stw(layer_name(l, "mlp_sconv.weight")),
-                  seq.xb_.data(), ctmp.data());
-      std::copy(ctmp.begin(), ctmp.end(), seq.xb_.begin());
-    }
     if (cfg.layer_is_moe(l)) moe_layer(seq, l, seq.xb_.data(), seq.moe_.data());
     else dense_ffn(l, seq.xb_.data(), seq.moe_.data());
+    if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "mlp_sconv.weight"))) {
+      sconv_apply(seq.conv_mlp_[l], sK, cfg.hidden_size, stw(layer_name(l, "mlp_sconv.weight")),
+                  seq.moe_.data(), ctmp.data());
+      std::copy(ctmp.begin(), ctmp.end(), seq.moe_.begin());
+    }
     add_inplace(seq.x_.data(), seq.moe_.data(), cfg.hidden_size);
   }
 
