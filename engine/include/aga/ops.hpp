@@ -58,6 +58,14 @@ void swiglu_ffn(const WeightRef& gate, const WeightRef& up, const WeightRef& dow
                 const float* x, float* out, float scale,
                 float* tmp_gate, float* tmp_up);
 
+// Batched MoE experts: out[hidden] = sum_e weights[e] * down_e(silu(gate_e@x)*(up_e@x)).
+// All `n` experts are computed in just two large parallel regions (gate+up, then
+// down) to amortize thread-pool overhead — the key to using many cores well.
+// h_scratch must hold n*inter floats, out_scratch n*hidden floats.
+void moe_experts(const WeightRef* gate, const WeightRef* up, const WeightRef* down,
+                 const float* weights, int n, const float* x, float* out,
+                 int64_t inter, int64_t hidden, float* h_scratch, float* out_scratch);
+
 // Rotary position embedding applied in place to a [n_heads, head_dim] block for
 // one token at absolute position `pos`. Uses the standard rotate-half layout.
 void rope_apply(float* vec, int64_t n_heads, int64_t head_dim, int64_t pos, double theta);

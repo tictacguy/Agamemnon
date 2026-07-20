@@ -276,6 +276,37 @@ void swiglu_ffn(const WeightRef& gate, const WeightRef& up, const WeightRef& dow
   });
 }
 
+void moe_experts(const WeightRef* gate, const WeightRef* up, const WeightRef* down,
+                 const float* weights, int n, const float* x, float* out,
+                 int64_t inter, int64_t hidden, float* h_scratch, float* out_scratch) {
+  if (n <= 0) { std::fill(out, out + hidden, 0.0f); return; }
+  // Region A: all experts' gate+up, over the flattened [n * inter] row space.
+  parallel_for(static_cast<size_t>(n) * inter, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      const int64_t e = static_cast<int64_t>(i) / inter;
+      const int64_t r = static_cast<int64_t>(i) % inter;
+      float g = row_dot(gate[e], r, x);
+      float u = row_dot(up[e], r, x);
+      h_scratch[i] = silu(g) * u;
+    }
+  });
+  // Region B: all experts' down projection, over [n * hidden].
+  parallel_for(static_cast<size_t>(n) * hidden, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      const int64_t e = static_cast<int64_t>(i) / hidden;
+      const int64_t j = static_cast<int64_t>(i) % hidden;
+      out_scratch[i] = row_dot(down[e], j, h_scratch + e * inter);
+    }
+  });
+  // Weighted accumulation into out.
+  std::fill(out, out + hidden, 0.0f);
+  for (int e = 0; e < n; ++e) {
+    const float w = weights[e];
+    const float* eo = out_scratch + static_cast<size_t>(e) * hidden;
+    for (int64_t j = 0; j < hidden; ++j) out[j] += w * eo[j];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // RoPE
 // ---------------------------------------------------------------------------

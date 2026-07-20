@@ -48,11 +48,13 @@ add_library(aga STATIC ${AGA_CORE_SOURCES})
 target_include_directories(aga PUBLIC engine/include)
 target_link_libraries(aga PUBLIC Threads::Threads)
 
-if(AGA_NATIVE AND NOT AGA_CUDA)
+if(AGA_NATIVE)
   include(CheckCXXCompilerFlag)
   check_cxx_compiler_flag("-march=native" HAS_MARCH_NATIVE)
   if(HAS_MARCH_NATIVE)
-    target_compile_options(aga PRIVATE -march=native)
+    # Apply to C++ sources only (NOT .cu — nvcc rejects -march=native), so the
+    # CPU kernels stay vectorized (AVX2/AVX-512) even in a CUDA-enabled build.
+    target_compile_options(aga PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-march=native>)
   endif()
 endif()
 

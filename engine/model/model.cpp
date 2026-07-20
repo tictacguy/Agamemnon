@@ -42,6 +42,9 @@ SequenceState::SequenceState(const ModelConfig& cfg, int64_t max_context)
   // router emits n_routed + n_shared logits (gate.weight rows).
   router_logits_.assign(std::max<int64_t>(1, cfg.n_routed_experts + cfg.n_shared_experts), 0.0f);
   rel_q_.assign(cfg.n_heads * std::max<int64_t>(1, cfg.d_rel), 0.0f);
+  const int64_t kt = cfg.n_active_experts + cfg.n_shared_experts;
+  expert_h_.assign(kt * std::max<int64_t>(1, cfg.moe_intermediate), 0.0f);
+  expert_out_.assign(kt * hidden, 0.0f);
 
   if (cfg.use_sconv && cfg.sconv_kernel > 1) {
     const int64_t K1 = cfg.sconv_kernel - 1;
@@ -355,27 +358,29 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   float wsum = 0.0f; for (int64_t e : idx) wsum += gate[e];
   const float norm = (cfg.norm_topk_prob && wsum > 0) ? 1.0f / wsum : 1.0f;
 
-  std::fill(out, out + cfg.hidden_size, 0.0f);
+  // Gather the active experts (routed top-k + always-on shared) and run them all
+  // in two big parallel regions (see moe_experts) instead of per-expert regions.
+  std::vector<WeightRef> g_w, u_w, d_w;
+  std::vector<float> w_w;
+  g_w.reserve(k + cfg.n_shared_experts);
   for (int64_t e : idx) {
     ExpertHandle h = experts_->acquire(layer, e);
     if (!h.valid()) throw std::runtime_error("expert acquire failed");
-    const float w = gate[e] * norm * (float)cfg.routed_scaling;
-    swiglu_ffn(h.gate, h.up, h.down, h_norm, out, w, seq.ffn_g_.data(), seq.ffn_u_.data());
+    g_w.push_back(h.gate); u_w.push_back(h.up); d_w.push_back(h.down);
+    w_w.push_back(gate[e] * norm * (float)cfg.routed_scaling);
   }
-
-  // Shared experts (always on): shared_w13 [n_shared, 2*inter, hidden] and
-  // shared_w2 [n_shared, hidden, inter]. Slice per shared expert and sum. Their
-  // gate weight comes from the extra router logits (indices n_exp..n_gate).
   std::string sw13n = layer_name(layer, "mlp.shared_experts.shared_w13_weight");
   std::string sw2n = layer_name(layer, "mlp.shared_experts.shared_w2_weight");
   if (cfg.n_shared_experts > 0 && st_.has(sw13n) && st_.has(sw2n)) {
     for (int64_t j = 0; j < cfg.n_shared_experts; ++j) {
       ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, cfg.moe_intermediate, cfg.hidden_size);
       if (!sh.valid()) break;
-      float sw = cfg.shared_expert_sink ? 1.0f / (1.0f + std::exp(-logits[n_exp + j])) : 1.0f;
-      swiglu_ffn(sh.gate, sh.up, sh.down, h_norm, out, sw, seq.ffn_g_.data(), seq.ffn_u_.data());
+      g_w.push_back(sh.gate); u_w.push_back(sh.up); d_w.push_back(sh.down);
+      w_w.push_back(cfg.shared_expert_sink ? 1.0f / (1.0f + std::exp(-logits[n_exp + j])) : 1.0f);
     }
   }
+  moe_experts(g_w.data(), u_w.data(), d_w.data(), w_w.data(), (int)g_w.size(), h_norm, out,
+              cfg.moe_intermediate, cfg.hidden_size, seq.expert_h_.data(), seq.expert_out_.data());
 
   if (prefetch_enabled_ && layer + 1 < cfg.n_layers && cfg.layer_is_moe(layer + 1))
     for (int64_t e : idx) experts_->prefetch(layer + 1, e);

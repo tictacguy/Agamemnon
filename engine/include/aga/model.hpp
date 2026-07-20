@@ -33,6 +33,10 @@ class SequenceState {
   std::vector<int64_t> kv_dims_;             // kv_dim of each layer
   std::vector<float> x_, xb_, xb2_, q_, k_, v_, att_, moe_, ffn_g_, ffn_u_, router_logits_;
   std::vector<float> rel_q_;  // relative-attention query [n_heads * d_rel]
+  // Batched-expert scratch: all active experts computed in 2 big parallel
+  // regions per MoE layer (not 3 per expert) to amortize thread-pool overhead.
+  std::vector<float> expert_h_;    // [(k+shared) * moe_intermediate]
+  std::vector<float> expert_out_;  // [(k+shared) * hidden]
   // Short-conv history: per layer, (K-1) recent inputs (oldest first) for the
   // attn-input, MLP-input, K and V conv sites. Empty unless use_sconv.
   std::vector<std::vector<float>> conv_attn_, conv_mlp_, conv_k_, conv_v_;
