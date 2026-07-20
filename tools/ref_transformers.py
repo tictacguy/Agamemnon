@@ -75,13 +75,18 @@ def main():
                 h = out[0] if isinstance(out, (tuple, list)) else out
                 stat(f"L{idx}", h[0, 0])
             return hook
-        # sub-hooks on layer 0 to split attention vs mlp
-        if i == 0:
-            layer.self_attn.register_forward_hook(
-                lambda _m, _i, o: stat("L0.attn", (o[0] if isinstance(o, tuple) else o)[0, 0]))
-            layer.mlp.register_forward_hook(
-                lambda _m, _i, o: stat("L0.mlp", (o[0] if isinstance(o, tuple) else o)[0, 0]))
         hooks.append(layer.register_forward_hook(mk(i)))
+
+    # Full leaf-level breakdown of layer 0 (gate/up/down proj, sconv, norms).
+    def leaf_hook(tag):
+        def hook(_m, inp, out):
+            o = out[0] if isinstance(out, (tuple, list)) else out
+            if hasattr(o, "flatten"):
+                stat(f"L0/{tag}", o.reshape(-1, o.shape[-1])[0])
+        return hook
+    for sub_name, sub in layers[0].named_modules():
+        if sub_name and len(list(sub.children())) == 0:  # leaf
+            sub.register_forward_hook(leaf_hook(sub_name))
 
     ids = torch.tensor([[args.token]], dtype=torch.long)
     with torch.no_grad():

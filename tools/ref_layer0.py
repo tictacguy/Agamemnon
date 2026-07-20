@@ -4,21 +4,21 @@
 At pos 0 there is a single token, so attention is trivial (softmax over one
 element = 1) and q/k/relative/log-scaling are all irrelevant: the attention
 output is just o_proj(v_sconv(Wv @ h)). This lets us compute the EXACT expected
-layer-0 activations directly from the safetensors — no transformers, no GPU, a
-few hundred MB of weights — and compare tag-for-tag against agamemnon's
-AGA_DUMP output (embed / embed_norm / L0.attn / L0.mlp / L0).
+layer-0 activations directly from the safetensors -- no transformers, no GPU.
+
+It computes L0 under BOTH short-conv tap conventions (current token uses the
+last tap K-1, or the first tap 0) so we can see which matches the real model.
 
 Usage:
-    python3 tools/ref_layer0.py --model /path/to/Inkling --token 976
+    python3 tools/ref_layer0.py --model <dir> --token 34
 """
 import argparse, json, os, glob, struct
 import numpy as np
 
 
-# ---- minimal safetensors reader (mmap, bf16/f16/f32) -----------------------
 class ST:
     def __init__(self, model_dir):
-        self.shards = {}  # name -> (path, dtype, shape, off0, off1, data_start)
+        self.shards = {}
         idx = glob.glob(os.path.join(model_dir, "*.safetensors.index.json"))
         files = ([os.path.join(model_dir, f) for f in
                   {v for v in json.load(open(idx[0]))["weight_map"].values()}]
@@ -40,11 +40,9 @@ class ST:
 
     def get(self, name):
         path, dt, shape, o0, o1, ds = self.shards[name]
-        raw = np.memmap(path, dtype=np.uint8, mode="r",
-                        offset=ds + o0, shape=(o1 - o0,))
+        raw = np.memmap(path, dtype=np.uint8, mode="r", offset=ds + o0, shape=(o1 - o0,))
         if dt in ("BF16", "bfloat16"):
-            u16 = raw.view(np.uint16).astype(np.uint32) << 16
-            arr = u16.view(np.float32)
+            arr = (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
         elif dt in ("F16", "float16"):
             arr = raw.view(np.float16).astype(np.float32)
         elif dt in ("F32", "float32"):
@@ -56,7 +54,7 @@ class ST:
 
 def dump(tag, v):
     v = v.astype(np.float64)
-    print(f"[ref] {tag}: mean={v.mean():+.5f} std={v.std():.5f} "
+    print(f"[ref] {tag:22s} mean={v.mean():+.5f} std={v.std():.5f} "
           f"v0..4=[{' '.join(f'{x:+.5f}' for x in v[:5])}]")
 
 
@@ -64,72 +62,80 @@ def rmsnorm(x, w, eps):
     return (x / np.sqrt((x * x).mean() + eps)) * w
 
 
-def sconv_pos0(x, w):
-    # conv1d weight [dim,1,K] or [dim,K]; at pos0 only the current tap (K-1) fires
-    w = w.reshape(w.shape[0], -1)
-    return x + w[:, -1] * x  # + residual (InklingShortConvolution)
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--token", type=int, default=976)
+    ap.add_argument("--token", type=int, default=34)
     args = ap.parse_args()
 
     cfg = json.load(open(os.path.join(args.model, "config.json")))
     cfg = cfg.get("text_config", cfg)
-    H = cfg["hidden_size"]
     n_heads = cfg["num_attention_heads"]
     head_dim = cfg["head_dim"]
-    n_kv = cfg.get("swa_num_key_value_heads", cfg["num_key_value_heads"])  # layer 0 = sliding
+    n_kv = cfg.get("swa_num_key_value_heads", cfg["num_key_value_heads"])
     eps = cfg.get("rms_norm_eps", 1e-6)
     group = n_heads // n_kv
 
     st = ST(args.model)
     L = "model.llm.layers.0."
 
-    # embedding + embed_norm
     embed = st.get("model.llm.embed.weight")
     h = embed[args.token].copy()
-    dump("embed", h)
     if st.has("model.llm.embed_norm.weight"):
         h = rmsnorm(h, st.get("model.llm.embed_norm.weight"), eps)
     dump("embed_norm", h)
 
-    # ---- attention branch (pos 0: attn output = o_proj(v_sconv(Wv @ hn))) ----
-    hn = rmsnorm(h, st.get(L + "attn_norm.weight"), eps)
-    v = st.get(L + "attn.wv_dv.weight") @ hn           # [n_kv*head_dim]
-    if st.has(L + "attn.v_sconv.weight"):
-        v = sconv_pos0(v, st.get(L + "attn.v_sconv.weight"))
-    v = v.reshape(n_kv, head_dim)
-    attn = np.empty(n_heads * head_dim, dtype=np.float32)
-    for hh in range(n_heads):
-        attn[hh * head_dim:(hh + 1) * head_dim] = v[hh // group]  # softmax over 1 == identity
-    attn_out = st.get(L + "attn.wo_ud.weight") @ attn  # [H]
-    dump("L0.attn", attn_out)                          # matches agamemnon pre-attn_sconv dump
-    a = attn_out
-    if st.has(L + "attn_sconv.weight"):
-        a = sconv_pos0(a, st.get(L + "attn_sconv.weight"))
-    x = h + a
+    # inspect sconv weight tap magnitudes (does the current-token tap matter?)
+    for nm in ["attn.v_sconv.weight", "attn_sconv.weight", "mlp_sconv.weight"]:
+        w = st.get(L + nm).reshape(st.get(L + nm).shape[0], -1)  # [dim, K]
+        taps = [f"tap{i}: mean|w|={np.abs(w[:, i]).mean():.4f} mean={w[:, i].mean():+.4f}"
+                for i in range(w.shape[1])]
+        print(f"[ref] {nm}  {' | '.join(taps)}")
 
-    # ---- dense MLP branch ----
-    mn = rmsnorm(x, st.get(L + "mlp_norm.weight"), eps)
-    w13 = st.get(L + "mlp.w13_dn.weight")              # [2*inter, H]
-    inter = w13.shape[0] // 2
-    gu = w13 @ mn
-    gate, up = gu[:inter], gu[inter:]
-    hid = (gate / (1.0 + np.exp(-gate))) * up          # silu(gate)*up
-    mlp = st.get(L + "mlp.w2_md.weight") @ hid         # [H]
+    def sconv(x, wname, tap):
+        w = st.get(L + wname).reshape(st.get(L + wname).shape[0], -1)
+        return x + w[:, tap] * x  # pos0: only the current-token tap fires; + residual
+
+    def forward(tap):
+        # attention branch (pos 0: attn = o_proj(v_sconv(Wv @ hn)))
+        hn = rmsnorm(h, st.get(L + "attn_norm.weight"), eps)
+        v = st.get(L + "attn.wv_dv.weight") @ hn
+        if st.has(L + "attn.v_sconv.weight"):
+            v = sconv(v, "attn.v_sconv.weight", tap)
+        v = v.reshape(n_kv, head_dim)
+        attn = np.concatenate([v[hh // group] for hh in range(n_heads)])
+        attn_out = st.get(L + "attn.wo_ud.weight") @ attn
+        a = sconv(attn_out, "attn_sconv.weight", tap) if st.has(L + "attn_sconv.weight") else attn_out
+        x = h + a
+        # dense MLP branch
+        mn = rmsnorm(x, st.get(L + "mlp_norm.weight"), eps)
+        w13 = st.get(L + "mlp.w13_dn.weight")
+        inter = w13.shape[0] // 2
+        gu = w13 @ mn
+        gate, up = gu[:inter], gu[inter:]
+        hid = (gate / (1.0 + np.exp(-gate))) * up
+        mlp = st.get(L + "mlp.w2_md.weight") @ hid
+        if tap == -1:
+            print(f"[ref]   w13_dn={w13.shape} w2_md={st.get(L+'mlp.w2_md.weight').shape} inter={inter}")
+            dump("  mn(mlp_norm)", mn)
+            dump("  gate=gu[:inter]", gate)
+            dump("  up=gu[inter:]", up)
+            dump("  silu(gate)*up", hid)
+            dump("  down(pre-scale)", mlp)
+        if st.has(L + "mlp.global_scale"):
+            mlp = mlp * float(st.get(L + "mlp.global_scale").reshape(-1)[0])
+        m = sconv(mlp, "mlp_sconv.weight", tap) if st.has(L + "mlp_sconv.weight") else mlp
+        return attn_out, mlp, x + m
+
     if st.has(L + "mlp.global_scale"):
-        gs = float(st.get(L + "mlp.global_scale").reshape(-1)[0])
-        print(f"[ref] dense global_scale = {gs:.5f}")
-        mlp = mlp * gs
-    dump("L0.mlp", mlp)                                # matches agamemnon pre-mlp_sconv dump
-    m = mlp
-    if st.has(L + "mlp_sconv.weight"):
-        m = sconv_pos0(m, st.get(L + "mlp_sconv.weight"))
-    x = x + m
-    dump("L0", x)
+        print(f"[ref] dense global_scale = {float(st.get(L+'mlp.global_scale').reshape(-1)[0]):.6f}")
+
+    for tap, label in [(-1, "tap=K-1 (current=last)"), (0, "tap=0 (current=first)")]:
+        attn_out, mlp, l0 = forward(tap)
+        print(f"--- {label} ---")
+        dump("L0.attn", attn_out)
+        dump("L0.mlp", mlp)
+        dump("L0", l0)
 
 
 if __name__ == "__main__":
