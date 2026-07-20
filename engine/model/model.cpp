@@ -21,13 +21,23 @@ namespace aga {
 //   AGA_NO_QKNORM=1  skip QK-norm
 //   AGA_POS=none|rope|relative|alibi  override the positional scheme
 // Whichever one, when disabled, makes the output coherent is the wrong reconstruction.
-static bool g_no_sconv = false, g_no_qknorm = false, g_norm_plus1 = false;
+static bool g_no_sconv = false, g_no_qknorm = false, g_norm_plus1 = false, g_dump = false;
 static std::string g_pos_override;
 static void load_debug_flags() {
   g_no_sconv = std::getenv("AGA_NO_SCONV") != nullptr;
   g_no_qknorm = std::getenv("AGA_NO_QKNORM") != nullptr;
   g_norm_plus1 = std::getenv("AGA_NORM_PLUS1") != nullptr;  // RMSNorm as x*(1+w) (Gemma-style)
+  g_dump = std::getenv("AGA_DUMP") != nullptr;              // dump per-layer activations (pos 0)
   if (const char* p = std::getenv("AGA_POS")) g_pos_override = p;
+}
+
+// Activation dump for cross-checking against a reference implementation.
+static void dump_vec(const char* tag, const float* v, int64_t n) {
+  double s = 0, s2 = 0;
+  for (int64_t i = 0; i < n; ++i) { s += v[i]; s2 += (double)v[i] * v[i]; }
+  double mean = s / n, var = s2 / n - mean * mean;
+  std::fprintf(stderr, "[dump] %-14s mean=%+.5f std=%.5f  v[0..4]=% .5f % .5f % .5f % .5f % .5f\n",
+               tag, mean, std::sqrt(var < 0 ? 0 : var), v[0], v[1], v[2], v[3], v[4]);
 }
 
 // ---------------------------------------------------------------------------
@@ -438,10 +448,14 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
   if (seq.pos_ >= seq.max_ctx_) throw std::runtime_error("exceeded max context");
 
   dequant_row(stw(embed_name_), token, seq.x_.data());
+  const bool dump = g_dump && seq.pos_ == 0;
+  if (dump) { std::fprintf(stderr, "[dump] token=%lld\n", (long long)token);
+              dump_vec("embed", seq.x_.data(), cfg.hidden_size); }
   if (cfg.use_embed_norm && st_.has(embed_norm_name_)) {
     std::vector<float> w; dequant_norm(stw(embed_norm_name_), w);
     rmsnorm(seq.x_.data(), seq.x_.data(), w.data(), cfg.hidden_size, cfg.rms_norm_eps);
   }
+  if (dump) dump_vec("embed_norm", seq.x_.data(), cfg.hidden_size);
 
   std::vector<float> anorm(cfg.hidden_size), mnorm(cfg.hidden_size), ctmp(cfg.hidden_size);
   const int sK = (int)cfg.sconv_kernel;
@@ -469,6 +483,10 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
       std::copy(ctmp.begin(), ctmp.end(), seq.moe_.begin());
     }
     add_inplace(seq.x_.data(), seq.moe_.data(), cfg.hidden_size);
+    if (dump && (l < 2 || l == cfg.n_layers - 1)) {
+      char t[16]; std::snprintf(t, sizeof(t), "L%lld", (long long)l);
+      dump_vec(t, seq.x_.data(), cfg.hidden_size);
+    }
   }
 
   // Final norm + vocab projection only when logits are wanted. During prefill
