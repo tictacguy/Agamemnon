@@ -90,6 +90,51 @@ static void qk_norm(float* vec, int64_t n_heads, int64_t head_dim,
     rmsnorm(vec + h * head_dim, vec + h * head_dim, w.data(), head_dim, eps);
 }
 
+// Slice one expert (index e) out of a pair of fused tensors [E, 2*inter, hidden]
+// (gate+up) and [E, hidden, inter] (down), honoring int4/int8 quantization with
+// per-expert scales/zeros. Shared by routed and shared experts.
+static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
+                                const std::string& w2n, int64_t e,
+                                int64_t inter, int64_t hidden) {
+  ExpertHandle h;
+  const SafeTensors::View* w13 = st.find(w13n);
+  const SafeTensors::View* w2 = st.find(w2n);
+  if (!w13 || !w2) return h;
+  const DType qt = st.expert_quant_dtype();
+  if (qt == DType::Unknown) {
+    const DType dt = w13->dtype;
+    const int bits = dtype_bits(dt);
+    const uint8_t* w13b = w13->data + (2 * inter * hidden * e * bits) / 8;
+    const uint8_t* w2b = w2->data + (hidden * inter * e * bits) / 8;
+    h.gate = {w13b, nullptr, nullptr, inter, hidden, 0, dt};
+    h.up = {w13b + (inter * hidden * bits) / 8, nullptr, nullptr, inter, hidden, 0, dt};
+    h.down = {w2b, nullptr, nullptr, hidden, inter, 0, w2->dtype};
+    return h;
+  }
+  const int gs = st.expert_group_size();
+  const int bits = dtype_bits(qt);
+  const bool grouped = (qt == DType::I4 || qt == DType::NF4);
+  const SafeTensors::View* w13s = st.find(w13n + ".scale");
+  const SafeTensors::View* w2s = st.find(w2n + ".scale");
+  const SafeTensors::View* w13z = st.find(w13n + ".zero");
+  const SafeTensors::View* w2z = st.find(w2n + ".zero");
+  if (!w13s || !w2s) return h;
+  const int64_t ng13 = grouped ? (hidden + gs - 1) / gs : 1;
+  const int64_t ng2 = grouped ? (inter + gs - 1) / gs : 1;
+  const uint8_t* w13b = w13->data + (2 * inter * hidden * e * bits) / 8;
+  const uint8_t* w2b = w2->data + (hidden * inter * e * bits) / 8;
+  const float* w13sc = reinterpret_cast<const float*>(w13s->data) + e * 2 * inter * ng13;
+  const float* w2sc = reinterpret_cast<const float*>(w2s->data) + e * hidden * ng2;
+  const float* w13ze = w13z ? reinterpret_cast<const float*>(w13z->data) + e * 2 * inter * ng13 : nullptr;
+  const float* w2ze = w2z ? reinterpret_cast<const float*>(w2z->data) + e * hidden * ng2 : nullptr;
+  const int g = grouped ? gs : 0;
+  h.gate = {w13b, w13sc, w13ze, inter, hidden, g, qt};
+  h.up = {w13b + (inter * hidden * bits) / 8, w13sc + inter * ng13,
+          w13ze ? w13ze + inter * ng13 : nullptr, inter, hidden, g, qt};
+  h.down = {w2b, w2sc, w2ze, hidden, inter, g, qt};
+  return h;
+}
+
 static void split_gate_up(const WeightRef& w13, WeightRef& gate, WeightRef& up) {
   const int64_t inter = w13.rows / 2;
   const int bits = dtype_bits(w13.dtype);
@@ -324,17 +369,11 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   std::string sw13n = layer_name(layer, "mlp.shared_experts.shared_w13_weight");
   std::string sw2n = layer_name(layer, "mlp.shared_experts.shared_w2_weight");
   if (cfg.n_shared_experts > 0 && st_.has(sw13n) && st_.has(sw2n)) {
-    WeightRef w13 = stw(sw13n), w2 = stw(sw2n);
-    const int64_t inter = cfg.moe_intermediate, hidden = cfg.hidden_size;
-    const int bits = dtype_bits(w13.dtype);
     for (int64_t j = 0; j < cfg.n_shared_experts; ++j) {
-      WeightRef g, u, d;
-      const uint8_t* base13 = w13.data + (j * 2 * inter * hidden * bits) / 8;
-      g.data = base13; g.dtype = w13.dtype; g.rows = inter; g.cols = hidden;
-      u.data = base13 + (inter * hidden * bits) / 8; u.dtype = w13.dtype; u.rows = inter; u.cols = hidden;
-      d.data = w2.data + (j * hidden * inter * bits) / 8; d.dtype = w2.dtype; d.rows = hidden; d.cols = inter;
+      ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, cfg.moe_intermediate, cfg.hidden_size);
+      if (!sh.valid()) break;
       float sw = cfg.shared_expert_sink ? 1.0f / (1.0f + std::exp(-logits[n_exp + j])) : 1.0f;
-      swiglu_ffn(g, u, d, h_norm, out, sw, seq.ffn_g_.data(), seq.ffn_u_.data());
+      swiglu_ffn(sh.gate, sh.up, sh.down, h_norm, out, sw, seq.ffn_g_.data(), seq.ffn_u_.data());
     }
   }
 
