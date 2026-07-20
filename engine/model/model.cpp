@@ -466,6 +466,7 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     // Attention branch: norm -> attn -> sconv(on the OUTPUT) -> residual add.
     rmsnorm(seq.xb_.data(), seq.x_.data(), anorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
     attention(seq, l, seq.xb_.data(), seq.xb2_.data());
+    if (dump && l == 0) dump_vec("L0.attn", seq.xb2_.data(), cfg.hidden_size);
     if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "attn_sconv.weight"))) {
       sconv_apply(seq.conv_attn_[l], sK, cfg.hidden_size, stw(layer_name(l, "attn_sconv.weight")),
                   seq.xb2_.data(), ctmp.data());
@@ -477,6 +478,7 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     rmsnorm(seq.xb_.data(), seq.x_.data(), mnorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
     if (cfg.layer_is_moe(l)) moe_layer(seq, l, seq.xb_.data(), seq.moe_.data());
     else dense_ffn(l, seq.xb_.data(), seq.moe_.data());
+    if (dump && l == 0) dump_vec("L0.mlp", seq.moe_.data(), cfg.hidden_size);
     if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "mlp_sconv.weight"))) {
       sconv_apply(seq.conv_mlp_[l], sK, cfg.hidden_size, stw(layer_name(l, "mlp_sconv.weight")),
                   seq.moe_.data(), ctmp.data());
