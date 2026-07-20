@@ -117,24 +117,39 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
     case DType::I4:
     case DType::NF4: {
       // Two 4-bit codes per byte: element 2k in low nibble, 2k+1 in high nibble.
+      // Group-major loop: the scale/zero and the group index are hoisted out of
+      // the inner loop (the per-element `k/gs` division and scale lookup were the
+      // int4 hot-path bottleneck), and two nibbles are unpacked per byte.
       const uint8_t* w = W.data + r * ((cols + 1) / 2);
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
       const float* scales = W.scales ? W.scales + r * n_groups : nullptr;
       const float* zeros = W.zeros ? W.zeros + r * n_groups : nullptr;
-      for (int64_t k = 0; k < cols; ++k) {
-        uint8_t byte = w[k >> 1];
-        uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0x0F);
-        const int g = static_cast<int>(k / gs);
+      const bool nf4 = (W.dtype == DType::NF4);
+      for (int64_t g = 0; g < n_groups; ++g) {
+        const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
         const float scale = scales ? scales[g] : 1.0f;
-        float val;
-        if (W.dtype == DType::NF4) {
-          val = kNF4[code] * scale;
-        } else {
-          const float zp = zeros ? zeros[g] : 0.0f;
-          val = (static_cast<float>(code) - zp) * scale;
+        const float zp = zeros ? zeros[g] : 0.0f;
+        double gacc = 0.0;
+        int64_t k = lo;
+        if (k & 1) {  // leading odd element (only if group starts mid-byte)
+          uint8_t c = w[k >> 1] >> 4;
+          gacc += (nf4 ? kNF4[c] : (static_cast<float>(c) - zp)) * x[k];
+          ++k;
         }
-        acc += val * x[k];
+        for (; k + 1 < hi; k += 2) {
+          uint8_t byte = w[k >> 1];
+          uint8_t c0 = byte & 0x0F, c1 = byte >> 4;
+          float v0 = nf4 ? kNF4[c0] : (static_cast<float>(c0) - zp);
+          float v1 = nf4 ? kNF4[c1] : (static_cast<float>(c1) - zp);
+          gacc += v0 * x[k] + v1 * x[k + 1];
+        }
+        if (k < hi) {  // odd tail
+          uint8_t byte = w[k >> 1];
+          uint8_t c = (k & 1) ? (byte >> 4) : (byte & 0x0F);
+          gacc += (nf4 ? kNF4[c] : (static_cast<float>(c) - zp)) * x[k];
+        }
+        acc += gacc * scale;
       }
       break;
     }
