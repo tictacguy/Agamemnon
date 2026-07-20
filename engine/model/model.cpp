@@ -484,7 +484,7 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     }
     add_inplace(seq.x_.data(), seq.moe_.data(), cfg.hidden_size);
     if (dump && (l < 2 || l == cfg.n_layers - 1)) {
-      char t[16]; std::snprintf(t, sizeof(t), "L%lld", (long long)l);
+      char t[24]; std::snprintf(t, sizeof(t), "L%lld", (long long)l);
       dump_vec(t, seq.x_.data(), cfg.hidden_size);
     }
   }
