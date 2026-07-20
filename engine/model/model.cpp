@@ -100,10 +100,10 @@ static void sconv_apply(std::vector<float>& hist, int K, int64_t dim,
                         const WeightRef& w, const float* in, float* out) {
   std::vector<float> wr(K);
   for (int64_t c = 0; c < dim; ++c) {
-    dequant_row(w, c, wr.data());  // K taps for channel c
+    dequant_row(w, c, wr.data());  // K taps for channel c (w[K-1]=current, w[0]=oldest)
     float acc = wr[K - 1] * in[c];
     for (int i = 0; i < K - 1; ++i) acc += wr[i] * hist[(size_t)i * dim + c];
-    out[c] = acc;
+    out[c] = in[c] + acc;  // InklingShortConvolution adds the input back (residual)
   }
   for (int i = 0; i < K - 2; ++i)
     for (int64_t c = 0; c < dim; ++c) hist[(size_t)i * dim + c] = hist[(size_t)(i + 1) * dim + c];
