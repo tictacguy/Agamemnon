@@ -78,6 +78,13 @@ std::vector<std::string> ResourcePlan::report() const {
   out.push_back(b);
   std::snprintf(b, sizeof(b), "  expert cache: %zu resident; threads: %d", expert_cache, threads);
   out.push_back(b);
+  if (total_vram > 0) {
+    std::snprintf(b, sizeof(b),
+                  "  GPU present (%s VRAM): build -DAGA_CUDA=ON and run with AGA_GPU=1 to "
+                  "offload the expert FFN (VRAM-cached, scales with the card).",
+                  human(total_vram).c_str());
+    out.push_back(b);
+  }
   if (recommend_int4) {
     std::snprintf(b, sizeof(b),
                   "  RECOMMENDATION: quantize experts to int4 for ~4x less I/O "

@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "aga/device.hpp"
 #include "aga/log.hpp"
@@ -12,6 +15,19 @@
 #include "aga/threadpool.hpp"
 
 namespace aga {
+
+// Debug toggles to bisect the reconstructed Inkling ops on the real model:
+//   AGA_NO_SCONV=1   skip the short convolutions
+//   AGA_NO_QKNORM=1  skip QK-norm
+//   AGA_POS=none|rope|relative|alibi  override the positional scheme
+// Whichever one, when disabled, makes the output coherent is the wrong reconstruction.
+static bool g_no_sconv = false, g_no_qknorm = false;
+static std::string g_pos_override;
+static void load_debug_flags() {
+  g_no_sconv = std::getenv("AGA_NO_SCONV") != nullptr;
+  g_no_qknorm = std::getenv("AGA_NO_QKNORM") != nullptr;
+  if (const char* p = std::getenv("AGA_POS")) g_pos_override = p;
+}
 
 // ---------------------------------------------------------------------------
 // SequenceState
@@ -177,6 +193,10 @@ WeightRef Model::attn_w(int64_t layer, const char* which) const {
 std::unique_ptr<Model> Model::load(const std::string& model_dir) {
   auto m = std::unique_ptr<Model>(new Model());
   m->dir_ = model_dir;
+  load_debug_flags();
+  if (g_no_sconv || g_no_qknorm || !g_pos_override.empty())
+    AGA_INFO("debug toggles: no_sconv=%d no_qknorm=%d pos_override='%s'",
+             g_no_sconv, g_no_qknorm, g_pos_override.c_str());
   if (!m->st_.open_dir(model_dir)) throw std::runtime_error("safetensors: " + m->st_.error());
   m->cfg_ = ModelConfig::from_hf_config(model_dir);
   const ModelConfig& cfg = m->cfg_;
@@ -224,10 +244,12 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
   linear(attn_w(layer, "k"), h_norm, seq.k_.data());
   linear(attn_w(layer, "v"), h_norm, seq.v_.data());
 
+  const std::string& pos_mode = g_pos_override.empty() ? cfg.positional : g_pos_override;
+
   // Short-conv on K and V (Inkling attn.k_sconv / attn.v_sconv): causal
   // depthwise conv over the sequence, applied after projection.
   const int sK = (int)cfg.sconv_kernel;
-  if (cfg.use_sconv && sK > 1) {
+  if (cfg.use_sconv && !g_no_sconv && sK > 1) {
     std::string ks = layer_name(layer, "attn.k_sconv.weight");
     std::string vs = layer_name(layer, "attn.v_sconv.weight");
     std::vector<float> tmp(kv_dim);
@@ -238,10 +260,10 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
   // QK-norm: per-head RMSNorm on q and k (Inkling attn.q_norm / attn.k_norm).
   std::string qn = layer_name(layer, "attn.q_norm.weight");
   std::string kn = layer_name(layer, "attn.k_norm.weight");
-  if (st_.has(qn)) { std::vector<float> w; dequant_1d(stw(qn), w); qk_norm(seq.q_.data(), n_heads, head_dim, w, cfg.rms_norm_eps); }
-  if (st_.has(kn)) { std::vector<float> w; dequant_1d(stw(kn), w); qk_norm(seq.k_.data(), n_kv, head_dim, w, cfg.rms_norm_eps); }
+  if (!g_no_qknorm && st_.has(qn)) { std::vector<float> w; dequant_1d(stw(qn), w); qk_norm(seq.q_.data(), n_heads, head_dim, w, cfg.rms_norm_eps); }
+  if (!g_no_qknorm && st_.has(kn)) { std::vector<float> w; dequant_1d(stw(kn), w); qk_norm(seq.k_.data(), n_kv, head_dim, w, cfg.rms_norm_eps); }
 
-  if (cfg.positional == "rope") {
+  if (pos_mode == "rope") {
     rope_apply(seq.q_.data(), n_heads, head_dim, pos, cfg.rope_theta);
     rope_apply(seq.k_.data(), n_kv, head_dim, pos, cfg.rope_theta);
   }
@@ -252,7 +274,7 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
   // attention span (sliding_window for local layers, rel_extent for global).
   std::vector<float> rel;  // [n_heads * span]
   int64_t span = 0;
-  if (cfg.positional == "relative") {
+  if (pos_mode == "relative") {
     std::string wr_name = layer_name(layer, "attn.wr_du.weight");
     std::string rp_name = layer_name(layer, "attn.rel_logits_proj.proj");
     if (st_.has(wr_name) && st_.has(rp_name)) {
@@ -298,7 +320,7 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
         const float* k = seq.k_cache_[layer].data() + t * kv_dim + kvh * head_dim;
         float s = dot(q, k, head_dim) * scale;
         if (relh) s += relh[std::min<int64_t>(pos - t, span - 1)];  // relative bias
-        else if (cfg.positional == "alibi") s += slope * (float)(-(pos - t));
+        else if (pos_mode == "alibi") s += slope * (float)(-(pos - t));
         scores[t] = s;
       }
       softmax(scores.data() + start, T - start);
@@ -414,7 +436,7 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     dequant_1d(stw(layer_name(l, "mlp_norm.weight")), mnorm);
 
     rmsnorm(seq.xb_.data(), seq.x_.data(), anorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
-    if (cfg.use_sconv && sK > 1 && st_.has(layer_name(l, "attn_sconv.weight"))) {
+    if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "attn_sconv.weight"))) {
       sconv_apply(seq.conv_attn_[l], sK, cfg.hidden_size, stw(layer_name(l, "attn_sconv.weight")),
                   seq.xb_.data(), ctmp.data());
       std::copy(ctmp.begin(), ctmp.end(), seq.xb_.begin());
@@ -423,7 +445,7 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     add_inplace(seq.x_.data(), seq.xb2_.data(), cfg.hidden_size);
 
     rmsnorm(seq.xb_.data(), seq.x_.data(), mnorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
-    if (cfg.use_sconv && sK > 1 && st_.has(layer_name(l, "mlp_sconv.weight"))) {
+    if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "mlp_sconv.weight"))) {
       sconv_apply(seq.conv_mlp_[l], sK, cfg.hidden_size, stw(layer_name(l, "mlp_sconv.weight")),
                   seq.xb_.data(), ctmp.data());
       std::copy(ctmp.begin(), ctmp.end(), seq.xb_.begin());

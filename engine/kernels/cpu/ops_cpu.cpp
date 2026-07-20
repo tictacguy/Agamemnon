@@ -8,13 +8,75 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <vector>
 
+#include "aga/moe_backend.hpp"
 #include "aga/threadpool.hpp"
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace aga {
+
+// SIMD kernels can be disabled at runtime for A/B validation: AGA_NO_SIMD=1.
+static bool simd_enabled() {
+  static bool v = (std::getenv("AGA_NO_SIMD") == nullptr);
+  return v;
+}
+
+#if defined(__AVX2__)
+static inline float hsum256(__m256 v) {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  lo = _mm_add_ps(lo, hi);
+  __m128 sh = _mm_movehl_ps(lo, lo);
+  lo = _mm_add_ps(lo, sh);
+  sh = _mm_shuffle_ps(lo, lo, 0x1);
+  lo = _mm_add_ss(lo, sh);
+  return _mm_cvtss_f32(lo);
+}
+
+// AVX2 int4 (asymmetric, per-group) row·x. Unpacks 8 nibbles from 4 bytes per
+// iteration, dequantizes ((code-zp)*scale) and FMAs against x. Group-major so
+// scale/zero are hoisted. Falls to scalar for the <8 tail of a group.
+static float i4_row_dot_avx2(const uint8_t* w, const float* scales, const float* zeros,
+                             int64_t cols, int gs, const float* x) {
+  double acc = 0.0;
+  const int64_t ng = (cols + gs - 1) / gs;
+  const __m256i shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+  const __m256i mask = _mm256_set1_epi32(0xF);
+  for (int64_t g = 0; g < ng; ++g) {
+    const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
+    const float scale = scales ? scales[g] : 1.0f;
+    const float zp = zeros ? zeros[g] : 0.0f;
+    const __m256 vzp = _mm256_set1_ps(zp);
+    __m256 vacc = _mm256_setzero_ps();
+    int64_t k = lo;
+    const uint8_t* wp = w + (lo >> 1);  // lo is a multiple of gs (even) => byte-aligned
+    for (; k + 8 <= hi; k += 8, wp += 4) {
+      uint32_t packed;
+      std::memcpy(&packed, wp, 4);
+      __m256i codes = _mm256_and_si256(
+          _mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(packed)), shifts), mask);
+      __m256 f = _mm256_sub_ps(_mm256_cvtepi32_ps(codes), vzp);
+      __m256 vx = _mm256_loadu_ps(x + k);
+      vacc = _mm256_fmadd_ps(f, vx, vacc);
+    }
+    double gacc = hsum256(vacc);
+    for (; k < hi; ++k) {  // scalar tail (<8 elements)
+      uint8_t byte = w[k >> 1];
+      uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0x0F);
+      gacc += (static_cast<float>(code) - zp) * x[k];
+    }
+    acc += gacc * scale;
+  }
+  return static_cast<float>(acc);
+}
+#endif  // __AVX2__
 
 // ---------------------------------------------------------------------------
 // Scalar dtype decoders
@@ -126,6 +188,13 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
       const float* scales = W.scales ? W.scales + r * n_groups : nullptr;
       const float* zeros = W.zeros ? W.zeros + r * n_groups : nullptr;
       const bool nf4 = (W.dtype == DType::NF4);
+#if defined(__AVX2__)
+      // Vectorized path for int4 (the expert hot path). NF4 (lookup table) and
+      // odd group sizes stay on the scalar path below.
+      if (!nf4 && simd_enabled() && (gs % 8 == 0)) {
+        return i4_row_dot_avx2(w, scales, zeros, cols, gs, x);
+      }
+#endif
       for (int64_t g = 0; g < n_groups; ++g) {
         const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
         const float scale = scales ? scales[g] : 1.0f;
@@ -280,6 +349,11 @@ void moe_experts(const WeightRef* gate, const WeightRef* up, const WeightRef* do
                  const float* weights, int n, const float* x, float* out,
                  int64_t inter, int64_t hidden, float* h_scratch, float* out_scratch) {
   if (n <= 0) { std::fill(out, out + hidden, 0.0f); return; }
+  // Offload to an accelerator backend (e.g. GPU) if one is registered and it
+  // accepts the work; otherwise fall through to the CPU path.
+  if (MoeExpertsFn fn = moe_backend()) {
+    if (fn(gate, up, down, weights, n, x, out, inter, hidden)) return;
+  }
   // Region A: all experts' gate+up, over the flattened [n * inter] row space.
   parallel_for(static_cast<size_t>(n) * inter, [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {

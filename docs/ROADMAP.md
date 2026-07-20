@@ -60,6 +60,13 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
       experts + per-group/row scales directly from the fused tensors (~4x less
       I/O, ~4x more experts resident). Verified: int8 0.4% / int4 5.4% recon error.
 - [x] Skip the lm_head projection during prefill; per-token progress logging.
+- [x] Batched-expert MoE (all active experts in 2 parallel regions/layer) + apply
+      `-march=native` to CPU kernels even in CUDA builds (restored AVX vectorization).
+- [x] **AVX2 int4 dot** for the expert hot path (`AGA_NO_SIMD=1` to disable/A-B test).
+- [x] **Modular GPU offload** of the expert FFN (`engine/cuda/moe_gpu.cu`): a
+      VRAM-cached int4 expert store sized from `cudaMemGetInfo` — GPU-agnostic,
+      scales from a 12 GB card to an 80 GB one. Registers behind the `moe_backend`
+      seam; opt-in with `AGA_GPU=1`; CPU fallback on any miss/error.
 
 ## V3 — Expert paging & throughput
 
