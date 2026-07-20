@@ -10,9 +10,19 @@ Usage:
     python3 tools/ref_transformers.py --model <hf_snapshot_dir> --token 34 \
         --offload /tmp/inkling_off
 """
-import argparse, glob, os
+import argparse, glob, inspect, os
 import torch
-from transformers import AutoModelForCausalLM, AutoConfig
+import transformers.models.inkling.modeling_inkling as M
+
+
+def pick_model_class():
+    classes = {n: c for n, c in inspect.getmembers(M, inspect.isclass)
+               if n.startswith("Inkling")}
+    for pref in ("ForConditionalGeneration", "ForCausalLM"):
+        for n, c in classes.items():
+            if n.endswith(pref):
+                return n, c
+    raise RuntimeError(f"no loadable Inkling model class among {list(classes)}")
 
 
 def stat(tag, t):
@@ -35,24 +45,25 @@ def main():
     print(f"[hf] loading {mdir}", flush=True)
 
     os.makedirs(args.offload, exist_ok=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        mdir, torch_dtype=torch.bfloat16, device_map="auto",
-        offload_folder=args.offload, low_cpu_mem_usage=True, trust_remote_code=True)
+    cls_name, cls = pick_model_class()
+    print(f"[hf] using model class {cls_name}", flush=True)
+    model = cls.from_pretrained(
+        mdir, dtype=torch.bfloat16, device_map="auto",
+        offload_folder=args.offload, low_cpu_mem_usage=True)
     model.eval()
 
-    # Locate the decoder-layer list + embedding modules by class name.
-    layers, embed_mod, embed_norm_mod = None, None, None
+    # Locate the TEXT decoder-layer list: the ModuleList whose children are
+    # InklingDecoderLayer (has self_attn + mlp). Pick the longest such list.
+    candidates = []
     for name, mod in model.named_modules():
-        cn = mod.__class__.__name__
-        if cn.endswith("DecoderLayer") and hasattr(mod, "self_attn"):
-            parent = mod
-        if name.endswith("layers") and isinstance(mod, torch.nn.ModuleList):
-            layers = mod
-    if layers is None:
-        # fall back: collect DecoderLayer instances in order
-        dl = [m for _, m in model.named_modules() if m.__class__.__name__.endswith("DecoderLayer")]
-        layers = dl
-    print(f"[hf] found {len(layers)} decoder layers", flush=True)
+        if isinstance(mod, torch.nn.ModuleList) and len(mod) > 0:
+            child = mod[0]
+            if child.__class__.__name__.endswith("DecoderLayer") and hasattr(child, "self_attn"):
+                candidates.append((name, mod))
+    if not candidates:
+        raise RuntimeError("no decoder-layer ModuleList found")
+    name, layers = max(candidates, key=lambda kv: len(kv[1]))
+    print(f"[hf] text decoder layers at '{name}': {len(layers)} layers", flush=True)
 
     want = {0, 1, len(layers) - 1}
     hooks = []
