@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <string>
 
 #include "aga/engine.hpp"
@@ -36,7 +37,7 @@ static const char* arg(int argc, char** argv, int& i) {
 }
 
 int main(int argc, char** argv) {
-  std::string model_dir, prompt, device = "auto";
+  std::string model_dir, prompt, device = "auto", token_ids;
   GenerationOptions opts;
   opts.max_tokens = 128;
   bool show_stats = false, self_check = false;
@@ -44,6 +45,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--model") model_dir = arg(argc, argv, i);
+    else if (a == "--token-ids") token_ids = arg(argc, argv, i);
     else if (a == "--prompt") prompt = arg(argc, argv, i);
     else if (a == "--max-tokens") opts.max_tokens = std::atoi(arg(argc, argv, i));
     else if (a == "--temp") opts.sampling.temperature = std::atof(arg(argc, argv, i));
@@ -59,13 +61,19 @@ int main(int argc, char** argv) {
   }
   if (model_dir.empty()) { usage(); return 2; }
   if (self_check) return run_self_check(model_dir);
-  if (prompt.empty()) { usage(); return 2; }
+  if (prompt.empty() && token_ids.empty()) { usage(); return 2; }
 
   try {
     auto engine = InferenceEngine::load(model_dir, device);
     auto tok = Tokenizer::load(model_dir, engine->config());
 
-    std::vector<int> prompt_ids = tok->encode(prompt, opts.add_bos);
+    std::vector<int> prompt_ids;
+    if (!token_ids.empty()) {  // raw ids, bypass tokenizer (exact reference debugging)
+      std::stringstream ss(token_ids); std::string t;
+      while (std::getline(ss, t, ',')) if (!t.empty()) prompt_ids.push_back(std::atoi(t.c_str()));
+    } else {
+      prompt_ids = tok->encode(prompt, opts.add_bos);
+    }
     std::fprintf(stderr, "[aga] prompt: %zu tokens\n", prompt_ids.size());
 
     auto t0 = std::chrono::steady_clock::now();

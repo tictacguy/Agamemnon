@@ -498,6 +498,15 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     rmsnorm(seq.xb_.data(), seq.x_.data(), fnw.data(), cfg.hidden_size, cfg.rms_norm_eps);
     linear(stw(lm_head_name_), seq.xb_.data(), logits);
     if (cfg.logits_mup > 1.0) scale_inplace(logits, 1.0f / (float)cfg.logits_mup, cfg.vocab_size);
+    if (dump) {
+      int64_t am = 0; for (int64_t i = 1; i < cfg.vocab_size; ++i) if (logits[i] > logits[am]) am = i;
+      double mean = 0, var = 0;
+      for (int64_t i = 0; i < cfg.vocab_size; ++i) mean += logits[i];
+      mean /= cfg.vocab_size;
+      for (int64_t i = 0; i < cfg.vocab_size; ++i) var += (logits[i]-mean)*(logits[i]-mean);
+      std::fprintf(stderr, "[dump] logits       mean=%+.5f std=%.5f argmax=%lld maxval=%+.4f\n",
+                   mean, std::sqrt(var/cfg.vocab_size), (long long)am, logits[am]);
+    }
   }
 
   seq.pos_++;
