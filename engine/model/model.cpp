@@ -425,6 +425,9 @@ void Model::dense_ffn(int64_t layer, const float* h_norm, float* out) {
   std::vector<float> tg(g.rows), tu(g.rows);
   swiglu_ffn(g, u, stw(layer_name(layer, "mlp.w2_md.weight")), h_norm, out, 1.0f,
              tg.data(), tu.data());
+  // InklingMLP scales the output by a learned global_scale.
+  std::string gsn = layer_name(layer, "mlp.global_scale");
+  if (st_.has(gsn)) { float gs = 1.0f; dequant_row(stw(gsn), 0, &gs); scale_inplace(out, gs, cfg_.hidden_size); }
 }
 
 // ---------------------------------------------------------------------------
