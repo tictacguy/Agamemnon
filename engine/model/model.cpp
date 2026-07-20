@@ -21,11 +21,12 @@ namespace aga {
 //   AGA_NO_QKNORM=1  skip QK-norm
 //   AGA_POS=none|rope|relative|alibi  override the positional scheme
 // Whichever one, when disabled, makes the output coherent is the wrong reconstruction.
-static bool g_no_sconv = false, g_no_qknorm = false;
+static bool g_no_sconv = false, g_no_qknorm = false, g_norm_plus1 = false;
 static std::string g_pos_override;
 static void load_debug_flags() {
   g_no_sconv = std::getenv("AGA_NO_SCONV") != nullptr;
   g_no_qknorm = std::getenv("AGA_NO_QKNORM") != nullptr;
+  g_norm_plus1 = std::getenv("AGA_NORM_PLUS1") != nullptr;  // RMSNorm as x*(1+w) (Gemma-style)
   if (const char* p = std::getenv("AGA_POS")) g_pos_override = p;
 }
 
@@ -81,6 +82,13 @@ SequenceState::SequenceState(const ModelConfig& cfg, int64_t max_context)
 static void dequant_1d(const WeightRef& w, std::vector<float>& out) {
   out.resize(w.rows);
   for (int64_t i = 0; i < w.rows; ++i) dequant_row(w, i, &out[i]);
+}
+
+// Dequantize a norm weight, applying the (1 + w) convention when requested
+// (AGA_NORM_PLUS1) — some architectures store RMSNorm gains centered at 0.
+static void dequant_norm(const WeightRef& w, std::vector<float>& out) {
+  dequant_1d(w, out);
+  if (g_norm_plus1) for (float& v : out) v += 1.0f;
 }
 
 // Split a fused gate+up weight [2*inter, cols] into gate [inter, cols] and
@@ -260,8 +268,8 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
   // QK-norm: per-head RMSNorm on q and k (Inkling attn.q_norm / attn.k_norm).
   std::string qn = layer_name(layer, "attn.q_norm.weight");
   std::string kn = layer_name(layer, "attn.k_norm.weight");
-  if (!g_no_qknorm && st_.has(qn)) { std::vector<float> w; dequant_1d(stw(qn), w); qk_norm(seq.q_.data(), n_heads, head_dim, w, cfg.rms_norm_eps); }
-  if (!g_no_qknorm && st_.has(kn)) { std::vector<float> w; dequant_1d(stw(kn), w); qk_norm(seq.k_.data(), n_kv, head_dim, w, cfg.rms_norm_eps); }
+  if (!g_no_qknorm && st_.has(qn)) { std::vector<float> w; dequant_norm(stw(qn), w); qk_norm(seq.q_.data(), n_heads, head_dim, w, cfg.rms_norm_eps); }
+  if (!g_no_qknorm && st_.has(kn)) { std::vector<float> w; dequant_norm(stw(kn), w); qk_norm(seq.k_.data(), n_kv, head_dim, w, cfg.rms_norm_eps); }
 
   if (pos_mode == "rope") {
     rope_apply(seq.q_.data(), n_heads, head_dim, pos, cfg.rope_theta);
@@ -425,15 +433,15 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
 
   dequant_row(stw(embed_name_), token, seq.x_.data());
   if (cfg.use_embed_norm && st_.has(embed_norm_name_)) {
-    std::vector<float> w; dequant_1d(stw(embed_norm_name_), w);
+    std::vector<float> w; dequant_norm(stw(embed_norm_name_), w);
     rmsnorm(seq.x_.data(), seq.x_.data(), w.data(), cfg.hidden_size, cfg.rms_norm_eps);
   }
 
   std::vector<float> anorm(cfg.hidden_size), mnorm(cfg.hidden_size), ctmp(cfg.hidden_size);
   const int sK = (int)cfg.sconv_kernel;
   for (int64_t l = 0; l < cfg.n_layers; ++l) {
-    dequant_1d(stw(layer_name(l, "attn_norm.weight")), anorm);
-    dequant_1d(stw(layer_name(l, "mlp_norm.weight")), mnorm);
+    dequant_norm(stw(layer_name(l, "attn_norm.weight")), anorm);
+    dequant_norm(stw(layer_name(l, "mlp_norm.weight")), mnorm);
 
     rmsnorm(seq.xb_.data(), seq.x_.data(), anorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
     if (cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "attn_sconv.weight"))) {
@@ -458,7 +466,7 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
   // Final norm + vocab projection only when logits are wanted. During prefill
   // (logits == nullptr) we skip the 201024x6144 lm_head — a large saving.
   if (logits) {
-    std::vector<float> fnw; dequant_1d(stw(final_norm_name_), fnw);
+    std::vector<float> fnw; dequant_norm(stw(final_norm_name_), fnw);
     rmsnorm(seq.xb_.data(), seq.x_.data(), fnw.data(), cfg.hidden_size, cfg.rms_norm_eps);
     linear(stw(lm_head_name_), seq.xb_.data(), logits);
     if (cfg.logits_mup > 1.0) scale_inplace(logits, 1.0f / (float)cfg.logits_mup, cfg.vocab_size);
