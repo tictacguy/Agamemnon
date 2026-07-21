@@ -257,16 +257,17 @@ int main(int argc, char** argv) {
   auto setenv_default = [](const char* k, const char* v) {
     if (!std::getenv(k)) setenv(k, v, 1);
   };
+  // The full CUDA engine is still a stub; GPU acceleration is the MoE offload
+  // seam (AGA_GPU=1) on top of the CPU engine — so profiles pin the CPU engine
+  // (an explicit --device cuda still overrides).
+  if (device.empty()) device = "cpu";
   if (profile == "fullspeed") {
-    if (device.empty()) device = "cuda";
     setenv_default("AGA_RAM_FRACT", "0.95");
     setenv_default("AGA_GPU", "1");
   } else if (profile == "fullquality") {
-    if (device.empty()) device = "auto";
     setenv_default("AGA_RAM_FRACT", "0.90");
   } else {  // balanced (default)
     profile = "balanced";
-    if (device.empty()) device = "auto";
     setenv_default("AGA_RAM_FRACT", "0.90");
   }
   AGA_INFO("profile '%s': device=%s RAM_FRACT=%s GPU=%s", profile.c_str(), device.c_str(),

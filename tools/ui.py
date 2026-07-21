@@ -60,7 +60,7 @@ def cmd_splash():
         print("\n  A G A M E M N O N\n  a runtime for enormous sparse (MoE) models — built for Inkling\n")
         return
     cols = console.size.width
-    art = _render_image(width=min(72, max(40, cols - 4)))
+    art = _render_image(width=min(40, max(24, cols - 4)))
     console.print()
     if art is not None:
         console.print(art)  # left-aligned

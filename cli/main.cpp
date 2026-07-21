@@ -22,9 +22,13 @@ int run_self_check(const std::string& model_dir);  // defined in selfcheck.cpp
 
 // A serving profile is a bundle of runtime knobs; explicit env always wins.
 static void apply_profile(const std::string& profile, std::string& device) {
+  // The full CUDA *engine* is still a stub; GPU acceleration comes from the MoE
+  // offload seam (AGA_GPU=1), which runs on top of the CPU engine. So profiles
+  // pin the CPU engine (an explicit --device cuda still overrides) and only turn
+  // on the offload + tune the cache.
+  if (device == "auto") device = "cpu";
   auto set_default = [](const char* k, const char* v) { if (!std::getenv(k)) setenv(k, v, 1); };
   if (profile == "fullspeed") {
-    if (device == "auto") device = "cuda";
     set_default("AGA_RAM_FRACT", "0.95"); set_default("AGA_GPU", "1");
   } else {  // balanced / fullquality
     set_default("AGA_RAM_FRACT", "0.90");
