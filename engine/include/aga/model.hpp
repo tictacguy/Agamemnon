@@ -40,6 +40,10 @@ class SequenceState {
   // Short-conv history: per layer, (K-1) recent inputs (oldest first) for the
   // attn-input, MLP-input, K and V conv sites. Empty unless use_sconv.
   std::vector<std::vector<float>> conv_attn_, conv_mlp_, conv_k_, conv_v_;
+  // Per-layer routed-expert ids chosen for the PREVIOUS token. Decode routes
+  // similarly across adjacent tokens, so these drive an accurate whole-forward
+  // prefetch that overlaps expert I/O with compute.
+  std::vector<std::vector<int32_t>> route_hist_;
 };
 
 class Model {

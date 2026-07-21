@@ -84,6 +84,7 @@ SequenceState::SequenceState(const ModelConfig& cfg, int64_t max_context)
       conv_v_[l].assign(K1 * kv_dims_[l], 0.0f);
     }
   }
+  route_hist_.assign(cfg.n_layers, {});
 }
 
 // ---------------------------------------------------------------------------
@@ -441,8 +442,9 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   moe_experts(g_w.data(), u_w.data(), d_w.data(), w_w.data(), (int)g_w.size(), h_norm, out,
               cfg.moe_intermediate, cfg.hidden_size, seq.expert_h_.data(), seq.expert_out_.data());
 
-  if (prefetch_enabled_ && layer + 1 < cfg.n_layers && cfg.layer_is_moe(layer + 1))
-    for (int64_t e : idx) experts_->prefetch(layer + 1, e);
+  // Record this token's picks so the next token's whole-forward prefetch (in
+  // Model::forward) can fault these experts in ahead of compute.
+  seq.route_hist_[layer].assign(idx.begin(), idx.end());
 }
 
 void Model::dense_ffn(int64_t layer, const float* h_norm, float* out) {
@@ -472,6 +474,13 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     rmsnorm(seq.x_.data(), seq.x_.data(), w.data(), cfg.hidden_size, cfg.rms_norm_eps);
   }
   if (dump) dump_vec("embed_norm", seq.x_.data(), cfg.hidden_size);
+
+  // Whole-forward prefetch: kick async reads for the experts this token will
+  // most likely need (same per-layer picks as the previous token) so their disk
+  // I/O overlaps the entire forward pass instead of stalling each layer.
+  if (prefetch_enabled_)
+    for (int64_t l = 0; l < cfg.n_layers; ++l)
+      for (int32_t e : seq.route_hist_[l]) experts_->prefetch(l, e);
 
   std::vector<float> anorm(cfg.hidden_size), mnorm(cfg.hidden_size), ctmp(cfg.hidden_size);
   const int sK = (int)cfg.sconv_kernel;
