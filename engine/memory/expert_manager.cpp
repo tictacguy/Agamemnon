@@ -35,18 +35,23 @@ ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size
   }
   const DType wdt = st->expert_quant_dtype() == DType::Unknown ? cfg.weight_dtype
                                                                : st->expert_quant_dtype();
+  const size_t per = dtype_storage_bytes(wdt, static_cast<size_t>(3) * inter_ * hidden_);
   if (max_resident == 0) {
-    // Bytes per expert (w13 gate+up + w2 down), then ~60% of RAM as the budget.
-    const size_t per = dtype_storage_bytes(wdt, static_cast<size_t>(3) * inter_ * hidden_);
-    const size_t budget = static_cast<size_t>(host_ram_bytes() * 0.60);
+    // Fraction of RAM to spend on the resident expert set. Default 0.85 (a
+    // dedicated inference box); lower it with AGA_RAM_FRACT if the host is shared.
+    double fract = 0.85;
+    if (const char* f = std::getenv("AGA_RAM_FRACT")) { double v = std::atof(f); if (v > 0 && v < 1) fract = v; }
+    const size_t budget = static_cast<size_t>(host_ram_bytes() * fract);
     max_resident = std::max<size_t>(cfg.n_active_experts * 4, per ? budget / per : 1024);
   }
   const size_t floor = static_cast<size_t>(cfg.n_active_experts + cfg.n_shared_experts + 4) * 2;
   capacity_ = std::max(floor, max_resident);
   stats_.capacity = capacity_;
-  AGA_INFO("ExpertManager(safetensors): capacity=%zu experts, %.1f MB/expert",
-           capacity_,
-           dtype_storage_bytes(cfg.weight_dtype, (size_t)3 * inter_ * hidden_) / 1e6);
+  const size_t total_experts = (size_t)(cfg.n_layers - cfg.first_k_dense) * cfg.n_routed_experts;
+  AGA_INFO("ExpertManager(safetensors): capacity=%zu / %zu experts (%.0f%% resident), %.1f MB/expert (%s)",
+           capacity_, total_experts,
+           total_experts ? 100.0 * std::min(capacity_, total_experts) / total_experts : 100.0,
+           per / 1e6, dtype_to_string(wdt));
 }
 
 std::string ExpertManager::w13_name(int64_t layer) const {
