@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ui.py — terminal UI for the agamemnon setup wizard (rich + rich-pixels).
 
-Renders assets/agamemnon.jpg as Unicode half-block "pixels" (▀/▄ + ANSI color)
+Renders assets/agamemnon.png as Unicode half-block "pixels" (▀/▄ + ANSI color)
 plus styled banners, step headers and status lines. setup.sh shells out to the
 subcommands here; if rich / rich-pixels / Pillow are missing it degrades to plain
 text so the wizard still runs.
@@ -19,7 +19,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGE = os.path.join(ROOT, "assets", "agamemnon.jpg")
+IMAGE = os.path.join(ROOT, "assets", "agamemnon.png")
 
 try:
     from rich.console import Console
@@ -116,6 +116,8 @@ def cmd_done(fast_dir, port, quality_dir=""):
     port = int(port)
     quality_dir = quality_dir or fast_dir
     blocks = [
+        ("INTERACTIVE CHAT — talk to the model in your terminal (streams + timing/throughput)",
+         f"./agamemnon chat --profile balanced"),
         ("BALANCED — int4 experts, 90% RAM cache, GPU if present (recommended default)",
          f"nohup ./build/aga-serve --model {fast_dir} --profile balanced --port {port} > aga-balanced.log 2>&1 &"),
         ("FULLSPEED — max throughput: 95% RAM cache + GPU offload + aggressive prefetch",

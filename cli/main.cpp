@@ -1,26 +1,139 @@
 // aga-run — load a model and generate from a prompt, streaming to stdout.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
+#include <unistd.h>
 
 #include "aga/engine.hpp"
 #include "aga/generate.hpp"
 #include "aga/log.hpp"
+#include "aga/sampler.hpp"
 #include "aga/tokenizer.hpp"
 
 using namespace aga;
 
 int run_self_check(const std::string& model_dir);  // defined in selfcheck.cpp
 
+// A serving profile is a bundle of runtime knobs; explicit env always wins.
+static void apply_profile(const std::string& profile, std::string& device) {
+  auto set_default = [](const char* k, const char* v) { if (!std::getenv(k)) setenv(k, v, 1); };
+  if (profile == "fullspeed") {
+    if (device == "auto") device = "cuda";
+    set_default("AGA_RAM_FRACT", "0.95"); set_default("AGA_GPU", "1");
+  } else {  // balanced / fullquality
+    set_default("AGA_RAM_FRACT", "0.90");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Interactive chat REPL: loads the model once, keeps the KV cache across turns
+// (only the new turn's tokens are prefilled), streams the reply, and prints
+// prefill/decode timing + throughput after each answer.
+// ---------------------------------------------------------------------------
+static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
+                     const GenerationOptions& opts, const std::string& effort,
+                     const std::string& profile) {
+  using clock = std::chrono::steady_clock;
+  const ModelConfig& cfg = engine.config();
+  const int64_t max_ctx = std::min<int64_t>(cfg.max_seq_len, 8192);
+  engine.reset(max_ctx);
+  std::vector<float> logits(cfg.vocab_size);
+  std::vector<int> history;
+  Sampler sampler(opts.sampling);
+  const bool tty = isatty(fileno(stderr));
+
+  auto is_stop = [&](int id) {
+    return id == tok.eos_id() || (cfg.eos_token_id >= 0 && id == (int)cfg.eos_token_id);
+  };
+  // Feed a token sequence into the KV cache; logits only for the final token.
+  auto feed = [&](const std::vector<int>& ids, bool want_logits, bool show_prefill) {
+    for (size_t i = 0; i < ids.size(); ++i) {
+      bool last = (i + 1 == ids.size());
+      engine.forward(ids[i], (last && want_logits) ? logits.data() : nullptr);
+      history.push_back(ids[i]);
+      if (show_prefill && tty && ids.size() > 4)
+        std::fprintf(stderr, "\r\033[K  [prefill %zu/%zu]", i + 1, ids.size()), std::fflush(stderr);
+    }
+    if (show_prefill && tty && ids.size() > 4) std::fprintf(stderr, "\r\033[K");
+  };
+
+  std::fprintf(stderr,
+      "\nagamemnon chat  [profile: %s | backend: %s]\n"
+      "  type your message and press enter; '/reset' clears context, '/exit' quits.\n\n",
+      profile.c_str(), engine.device());
+
+  std::string line;
+  bool first = true;
+  while (true) {
+    std::fprintf(stderr, "you> "); std::fflush(stderr);
+    if (!std::getline(std::cin, line)) break;
+    if (line == "/exit" || line == "/quit") break;
+    if (line == "/reset") { engine.reset(max_ctx); history.clear(); first = true;
+                            std::fprintf(stderr, "  [context cleared]\n\n"); continue; }
+    if (line.empty()) continue;
+
+    // Build this turn's template fragment (BOS + effort system only on turn 1).
+    std::string frag;
+    if (first)
+      frag += "<|message_system|><|content_text|>Thinking effort level: " + effort + "<|end_message|>";
+    frag += "<|message_user|><|content_text|>" + line + "<|end_message|><|message_model|>";
+    std::vector<int> ids = tok.encode(frag, /*add_bos=*/first);
+    first = false;
+
+    if (engine.position() + (int64_t)ids.size() + opts.max_tokens >= max_ctx) {
+      std::fprintf(stderr, "  [context full — use /reset]\n"); continue;
+    }
+
+    // Prefill only the new tokens (prior turns stay in the KV cache).
+    auto tp0 = clock::now();
+    feed(ids, /*want_logits=*/true, /*show_prefill=*/true);
+    double prefill_s = std::chrono::duration<double>(clock::now() - tp0).count();
+
+    // Stream the reply.
+    std::fprintf(stderr, "bot> "); std::fflush(stderr);
+    int gen = 0; std::string reply;
+    auto td0 = clock::now();
+    for (int step = 0; step < opts.max_tokens; ++step) {
+      int next = sampler.sample(logits.data(), cfg.vocab_size, history);
+      if (is_stop(next)) break;
+      std::string piece = tok.decode_token(next);
+      std::fputs(piece.c_str(), stdout); std::fflush(stdout);
+      reply += piece; history.push_back(next); ++gen;
+      if (engine.position() >= engine.max_context() - 1) break;
+      engine.forward(next, logits.data());
+    }
+    double decode_s = std::chrono::duration<double>(clock::now() - td0).count();
+    // Close the assistant turn in the KV cache so the next turn is well-formed.
+    { std::vector<int> close = tok.encode("<|end_message|><|content_model_end_sampling|>", false);
+      feed(close, false, false); }
+
+    std::fputc('\n', stdout); std::fflush(stdout);
+    std::fprintf(stderr,
+        "  --- %d prompt tok in %.1fs (%.2f tok/s prefill) | %d gen tok in %.1fs "
+        "(%.2f tok/s) | total %.1fs | ctx %lld/%lld ---\n\n",
+        (int)ids.size(), prefill_s, ids.size() / (prefill_s > 0 ? prefill_s : 1),
+        gen, decode_s, gen / (decode_s > 0 ? decode_s : 1), prefill_s + decode_s,
+        (long long)engine.position(), (long long)max_ctx);
+  }
+  std::fprintf(stderr, "\n  bye.\n");
+  return 0;
+}
+
 static void usage() {
   std::fprintf(stderr,
-      "Usage: aga-run --model DIR --prompt TEXT [options]\n"
-      "  --model DIR        model directory (model.json + weights/)\n"
-      "  --prompt TEXT      prompt text\n"
-      "  --max-tokens N     max new tokens (default 128)\n"
+      "Usage: aga-run --model DIR (--prompt TEXT | --chat) [options]\n"
+      "  --model DIR        model directory (native Inkling checkpoint)\n"
+      "  --prompt TEXT      one-shot prompt text\n"
+      "  --chat             interactive multi-turn chat REPL (streams + per-turn stats)\n"
+      "  --profile P        fullspeed | balanced | fullquality (tunes RAM/GPU/prefetch)\n"
+      "  --effort F         chat thinking-effort level 0..0.99 (default 0.7)\n"
+      "  --max-tokens N     max new tokens (default 128, chat 512)\n"
       "  --temp F           temperature (default 0.7, 0 = greedy)\n"
       "  --top-k N          top-k (default 40)\n"
       "  --top-p F          nucleus top-p (default 0.95)\n"
@@ -37,17 +150,20 @@ static const char* arg(int argc, char** argv, int& i) {
 }
 
 int main(int argc, char** argv) {
-  std::string model_dir, prompt, device = "auto", token_ids;
+  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7";
   GenerationOptions opts;
   opts.max_tokens = 128;
-  bool show_stats = false, self_check = false;
+  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--model") model_dir = arg(argc, argv, i);
     else if (a == "--token-ids") token_ids = arg(argc, argv, i);
     else if (a == "--prompt") prompt = arg(argc, argv, i);
-    else if (a == "--max-tokens") opts.max_tokens = std::atoi(arg(argc, argv, i));
+    else if (a == "--chat") chat = true;
+    else if (a == "--profile") profile = arg(argc, argv, i);
+    else if (a == "--effort") effort = arg(argc, argv, i);
+    else if (a == "--max-tokens") { opts.max_tokens = std::atoi(arg(argc, argv, i)); max_tokens_set = true; }
     else if (a == "--temp") opts.sampling.temperature = std::atof(arg(argc, argv, i));
     else if (a == "--top-k") opts.sampling.top_k = std::atoi(arg(argc, argv, i));
     else if (a == "--top-p") opts.sampling.top_p = std::atof(arg(argc, argv, i));
@@ -61,11 +177,15 @@ int main(int argc, char** argv) {
   }
   if (model_dir.empty()) { usage(); return 2; }
   if (self_check) return run_self_check(model_dir);
-  if (prompt.empty() && token_ids.empty()) { usage(); return 2; }
+  if (!profile.empty()) apply_profile(profile, device);
+  else profile = "balanced";
+  if (!chat && prompt.empty() && token_ids.empty()) { usage(); return 2; }
+  if (chat && !max_tokens_set) opts.max_tokens = 512;  // longer replies by default in chat
 
   try {
     auto engine = InferenceEngine::load(model_dir, device);
     auto tok = Tokenizer::load(model_dir, engine->config());
+    if (chat) return chat_repl(*engine, *tok, opts, effort, profile);
 
     std::vector<int> prompt_ids;
     if (!token_ids.empty()) {  // raw ids, bypass tokenizer (exact reference debugging)

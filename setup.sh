@@ -119,6 +119,17 @@ if [ "$DO_BUILD" = "1" ]; then
   ui ok "built ./build/aga-run and ./build/aga-serve ($CUDA_FLAG)"
 else
   ui warn "skipping build"
+  CUDA_FLAG="$([ -f build/CMakeCache.txt ] && grep -q 'AGA_CUDA:BOOL=ON' build/CMakeCache.txt && echo -DAGA_CUDA=ON || echo -DAGA_CUDA=OFF)"
+fi
+
+# Report whether the GPU / VRAM will actually be used at serve time. VRAM offload
+# needs BOTH a CUDA build AND a detected GPU; otherwise it is pure CPU.
+if [ "$CUDA_FLAG" = "-DAGA_CUDA=ON" ] && [ "$HAVE_CUDA" = "1" ]; then
+  ui ok "VRAM: ENABLED — ${VRAM_GB} GB will cache/offload experts (use --profile fullspeed or AGA_GPU=1)"
+elif [ "$HAVE_CUDA" = "1" ]; then
+  ui warn "VRAM: NOT USED — GPU present (${VRAM_GB} GB) but engine built CPU-only. Rebuild with the CUDA backend to use it."
+else
+  ui warn "VRAM: NOT USED — no NVIDIA GPU detected; running CPU-only."
 fi
 
 # ---------------------------------------------------------------------------

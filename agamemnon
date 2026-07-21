@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+#
+# agamemnon — thin launcher around the built binaries.
+#
+#   agamemnon chat  [--profile fullspeed|balanced|fullquality] [--model DIR] [...]
+#   agamemnon serve [--profile ...] [--model DIR] [--port N] [...]
+#   agamemnon setup
+#
+# `chat` opens an interactive REPL (streams the reply, prints per-turn timing +
+# throughput). The model checkpoint is resolved from the profile unless --model
+# is given: fullquality -> bf16 checkpoint, otherwise the int4 one.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
+
+RUN="$ROOT/build/aga-run"
+SERVE="$ROOT/build/aga-serve"
+
+die() { echo "agamemnon: $*" >&2; exit 1; }
+
+ensure_built() {
+  if [ ! -x "$RUN" ] || [ ! -x "$SERVE" ]; then
+    echo "agamemnon: building the engine (first run)..." >&2
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
+    cmake --build build -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" >/dev/null
+  fi
+}
+
+# Resolve a model dir for a profile if the user didn't pass --model.
+resolve_model() {  # $1 = profile
+  local profile="$1"
+  local int4="${AGA_INT4:-$ROOT/models/inkling-int4}"
+  local bf16="${AGA_SRC:-}"
+  if [ -z "$bf16" ]; then
+    bf16="$("$ROOT/.venv/bin/python" "$ROOT/tools/find_inkling.py" 2>/dev/null || \
+            python3 "$ROOT/tools/find_inkling.py" 2>/dev/null || true)"
+  fi
+  if [ "$profile" = "fullquality" ]; then
+    [ -n "$bf16" ] && { echo "$bf16"; return; }
+    [ -f "$int4/config.json" ] && { echo "$int4"; return; }
+  else
+    [ -f "$int4/config.json" ] && { echo "$int4"; return; }
+    [ -n "$bf16" ] && { echo "$bf16"; return; }
+  fi
+  die "no model found. Run ./setup.sh, or pass --model DIR (int4: $int4)."
+}
+
+# Pull --profile / --model out of the args (leave the rest for the binary).
+parse_common() {
+  PROFILE="balanced"; MODEL=""
+  REST=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile) PROFILE="$2"; shift 2 ;;
+      --model)   MODEL="$2";   shift 2 ;;
+      *)         REST+=("$1"); shift ;;
+    esac
+  done
+  [ -n "$MODEL" ] || MODEL="$(resolve_model "$PROFILE")"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  chat)
+    ensure_built; parse_common "$@"
+    echo "agamemnon: chat  profile=$PROFILE  model=$MODEL" >&2
+    exec "$RUN" --model "$MODEL" --profile "$PROFILE" --chat "${REST[@]}"
+    ;;
+  serve)
+    ensure_built; parse_common "$@"
+    echo "agamemnon: serve profile=$PROFILE  model=$MODEL" >&2
+    exec "$SERVE" --model "$MODEL" --profile "$PROFILE" "${REST[@]}"
+    ;;
+  setup)
+    exec "$ROOT/setup.sh" "$@"
+    ;;
+  ""|-h|--help)
+    cat >&2 <<EOF
+agamemnon — run Inkling locally
+
+  agamemnon chat  [--profile fullspeed|balanced|fullquality] [--model DIR]
+                  interactive chat REPL: streams the reply, shows prefill/decode
+                  timing and tokens/sec after every answer.
+  agamemnon serve [--profile ...] [--model DIR] [--port N]
+                  start the OpenAI-compatible HTTP server.
+  agamemnon setup one-command wizard (build, get model, quantize, print commands).
+
+Profiles: fullspeed (max tok/s, int4 + GPU), balanced (int4, default),
+          fullquality (bf16, max precision). The model dir is auto-resolved
+          from the profile unless --model is given.
+EOF
+    [ -z "$cmd" ] && exit 1 || exit 0
+    ;;
+  *)
+    die "unknown command '$cmd' (try: chat | serve | setup)"
+    ;;
+esac

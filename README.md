@@ -1,4 +1,4 @@
-![agamemnon](assets/agamemnon.jpg)
+![agamemnon](assets/agamemnon.png)
 
 # agamemnon
 
@@ -92,6 +92,23 @@ each on its own port so you can run them side by side):
 # fullquality — the original bf16 checkpoint
 ./build/aga-serve --model /path/to/inkling    --profile fullquality --port 8082
 ```
+
+### Interactive chat in the terminal
+
+For a quick REPL without an HTTP client, `agamemnon chat` loads the model once
+and keeps the conversation's KV cache across turns (only the new turn is
+prefilled). It streams the reply live and prints prefill/decode timing and
+tokens/sec after every answer:
+
+```bash
+./agamemnon chat --profile balanced        # model dir auto-resolved from the profile
+# you> Spiegami la relatività in una frase
+# bot> …streamed reply…
+# --- 14 prompt tok in 0.4s (35 tok/s prefill) | 88 gen tok in 41s (2.1 tok/s) | total 41s ---
+```
+
+`/reset` clears the context, `/exit` quits. `agamemnon serve` / `agamemnon setup`
+are the other subcommands.
 
 Any OpenAI client works unchanged against any of them:
 
