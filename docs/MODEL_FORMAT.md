@@ -31,9 +31,24 @@ model.llm.layers.{L}.mlp.experts.w2_weight    # [E, hidden, inter]    (down)
 ```
 
 `ExpertManager::acquire(layer, e)` points three `WeightRef`s at expert `e`'s byte
-range inside those tensors (gate = rows `[0,inter)`, up = `[inter,2*inter)`, down
-from `w2`) and `madvise`s just that slice resident. There is never a copy or a
-49k-file explosion — the whole ~2 TB model is two-plus files on disk.
+range inside those tensors and `madvise`s just that slice resident — never a copy.
+
+**Gate/up are interleaved by row**, not block-concatenated: row `2i` is gate
+channel `i`, row `2i+1` is up channel `i` (the same layout the dense MLP and the
+shared experts use). The slice sets `WeightRef.row_stride = 2` with `up` starting
+one row in, so the kernels read the even rows for gate and the odd rows for up
+without materializing. (Getting this wrong — reading it as `[gate…|up…]` blocks —
+silently corrupts every FFN; it was the original word-salad bug.)
+
+### Optional quantized serving (int8 / int4 / int2)
+
+`tools/quantize.py` writes a second native checkpoint whose **expert** tensors are
+quantized (attention/norms/embeddings stay bf16), plus a `quant.json`
+(`{"expert_qtype": "int4", "group_size": 128}`). The reader picks it up
+automatically. int4/int2 are packed (2/4 codes per byte) with a per-group scale +
+zero-point; int8 is per-row symmetric. `--dtype auto` selects the highest
+precision whose whole expert set fits ~80% of RAM (int8 → int4 → int2), so the
+model stays resident and decode becomes compute-bound instead of disk-bound.
 
 ## Tensor names (Inkling)
 

@@ -62,12 +62,20 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
 - [x] **Hardware-aware resource plan** at startup: RAM/cores/VRAM, per-token
       expert bytes, page-cache coverage, I/O-vs-compute verdict, and an int4
       recommendation when the model dwarfs RAM.
-- [x] **Streaming int4/int8 quantizer** (`tools/quantize.py`, numpy-only): quantizes
-      only the experts (per-expert streaming), drops vision/audio/MTP, writes a
-      native checkpoint + `quant.json`. `--dtype auto` picks int4/int8 from RAM.
-- [x] **Quantized expert streaming**: ExpertManager slices packed int4/int8
-      experts + per-group/row scales directly from the fused tensors (~4x less
-      I/O, ~4x more experts resident). Verified: int8 0.4% / int4 5.4% recon error.
+- [x] **Streaming int8/int4/int2 quantizer** (`tools/quantize.py`, numpy-only):
+      quantizes only the experts (per-expert streaming), drops vision/audio/MTP,
+      writes a native checkpoint + `quant.json`. `--dtype auto` picks the highest
+      precision (int8→int4→int2) whose expert set fits ~80% of RAM.
+- [x] **Quantized expert streaming**: ExpertManager slices packed int8/int4/int2
+      experts + per-group/row scales directly from the fused tensors (~2/4/8x less
+      I/O and more experts resident). int4/int2 packed 2/4 codes per byte.
+- [x] **Hot-expert pinning** (LFRU + explicit pin of the ~60% hottest after each
+      prompt) and **cross-token prefetch** (async readahead of the previous
+      token's per-layer experts) to keep the working set resident and overlap I/O.
+- [x] **Interactive chat REPL** (`agamemnon chat` / `aga-run --chat`): keeps the
+      KV cache across turns, streams the reply, prints per-turn timing/throughput.
+- [x] **Serving profiles** (`--profile fullspeed|balanced|fullquality`) tuning the
+      RAM cache / prefetch; the `agamemnon` launcher resolves the checkpoint.
 - [x] Skip the lm_head projection during prefill; per-token progress logging.
 - [x] Batched-expert MoE (all active experts in 2 parallel regions/layer) + apply
       `-march=native` to CPU kernels even in CUDA builds (restored AVX vectorization).

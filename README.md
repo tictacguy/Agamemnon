@@ -33,37 +33,43 @@ The numbers the engine is built to serve (from the model's `config.json`):
   width 3072 (dense layers 24576).
 - **Vocabulary ~201k**, weights **BF16** (a few FP32 tensors), ~2 TB on disk.
 - Inkling is also **multimodal** (vision + audio towers) and ships an MTP head;
-  agamemnon serves the **text** language model first and skips the rest at
-  conversion time.
+  agamemnon serves the **text** language model first and skips the rest (the
+  quantizer simply drops those tensors; nothing else is converted).
 
 ## How it holds a ~2 TB model on a small box
 
-The experts are stored as individual files and memory-mapped, never loaded up
-front. That single decision hands you a working memory hierarchy for free: the
-operating system's page cache keeps recently-used experts resident in RAM and
-lets the cold ones fall back to SSD, faulting them in only when the router asks
-for them. On top of that, agamemnon keeps an explicit least-recently-used working
-set, pins the experts the router keeps reaching for, and — while the current
-token is still computing — prefetches in the background the experts the next step
-is likely to need. On a GPU a third tier sits above these: a VRAM cache of the
-hottest experts, dequantized to fp16, backed by the quantized copies in RAM.
+The experts are memory-mapped, never loaded up front. That single decision hands
+you a working memory hierarchy for free: the operating system's page cache keeps
+recently-used experts resident in RAM and lets the cold ones fall back to disk,
+faulting them in only when the router asks for them. On top of that, agamemnon:
 
-Weights are quantized (INT4 by default, so Inkling's ~41B active parameters live
-in roughly 20 GB) and dequantized on the fly inside the math kernels, so a cold
-expert is never expanded to full precision in memory just to be multiplied once.
+- keeps an explicit LFRU (frequency + recency) working set sized to a
+  configurable fraction of your RAM (`AGA_RAM_FRACT`, ~85–95% on a dedicated box);
+- **pins the hot experts** — after each prompt it protects the ~60% most-used
+  experts so a burst of cold reads can't evict the set the conversation reuses;
+- **prefetches across tokens** — decode routes similarly step to step, so at the
+  start of each forward it kicks async reads for the previous token's per-layer
+  experts, overlapping their I/O with compute.
 
-The practical upshot: attention, the KV cache and the hot experts stay close to
-the compute, the long tail of rarely-used experts stays on disk, and the machine
-only ever pays for the sparsity it actually uses.
+**Hardware-driven quantization.** The experts are the only thing that streams, so
+`tools/quantize.py` quantizes *only* them and picks the width from your RAM: it
+keeps the highest precision whose whole expert set still fits (**int8 → int4 →
+int2**, ~2/4/8× smaller than bf16), so the set stays resident and you become
+compute-bound instead of disk-bound. Codes are dequantized on the fly inside the
+math kernels — a cold expert is never expanded to full precision just to be
+multiplied once. Attention, norms and embeddings stay bf16.
+
+The practical upshot: the hot experts and the KV cache stay close to the compute,
+the long tail stays on disk, and the machine only pays for the sparsity it uses.
 
 ## Getting it running
 
 **One command does everything.** `setup.sh` is a single self-contained wizard:
 it checks your toolchain, builds the engine, detects your hardware (RAM, cores,
-GPU), locates Inkling in your HuggingFace cache **or downloads it**, offers to
-**quantize the experts to int4** when the model dwarfs your RAM, and finally
-prints ready-to-run commands to start the server in each of the three serving
-profiles.
+GPU — and tells you whether VRAM will be used), locates Inkling in your
+HuggingFace cache **or downloads it**, offers to **quantize the experts** at the
+bit-width your RAM calls for (int8/int4/int2), and finally prints ready-to-run
+commands to start the server in each of the three serving profiles.
 
 ```bash
 git clone <your-fork-url> agamemnon && cd agamemnon
@@ -139,35 +145,41 @@ python3 tools/make_tiny_model.py --out models/tiny    # native config.json + mod
 The `--stats` line reports the expert manager's hit/miss/eviction/prefetch
 counters so you can watch the hierarchy at work.
 
-## The CUDA backend
+## GPU acceleration
 
-Built with `-DAGA_CUDA=ON`, agamemnon runs the entire forward pass on the GPU:
-activations and the KV cache stay on device, expert weights are staged into a
-VRAM cache above the RAM/SSD tiers, and the math runs in fp16. Because this repo
-can't test GPU code at build time, there is a one-command numerical check you run
-on your own GPU host before trusting it:
+The engine is built for the small-VRAM / large-RAM case: experts stream from
+RAM/disk and the forward runs on the CPU. A GPU can still help via the modular
+**MoE offload seam** (`engine/cuda/moe_gpu.cu`, built with `-DAGA_CUDA=ON`): a
+VRAM-cached int4 expert store that offloads the expert FFN, sized from whatever
+`cudaMemGetInfo` reports so it scales from a 12 GB card to an 80 GB one.
 
-```bash
-./build/aga-run --model models/tiny --self-check   # compares CUDA vs CPU logits
-```
+It is **opt-in and currently unvalidated** — enable it explicitly with
+`AGA_GPU=1`, never automatically, and note it does not yet handle the interleaved
+gate/up layout (those experts fall back to the CPU path). The `fullspeed` profile
+does **not** turn it on for you. The full device-resident CUDA *engine* is still
+being re-ported onto the native loader.
 
 ## Status
 
-The runtime — expert paging across VRAM/RAM/SSD, quantized kernels, the MoE
-router (sigmoid + selection bias + shared experts), GQA with per-layer
-sliding-window/global attention, the OpenAI server, CPU and CUDA backends — runs
-end to end on the model format. Inkling ships **no modeling code** (no
-`modeling_inkling.py`, no reference implementation), so its more unusual pieces
-are being **reconstructed from the config and the checkpoint's tensor names**:
+**The forward is verified correct.** Inkling ships no modeling code, so its
+unusual pieces were reconstructed from the config + tensor names and then
+checked, layer by layer, against the real `InklingForConditionalGeneration` in
+`transformers`: layer-0/1 activations match bit-for-bit and generation is
+coherent. What's implemented and validated:
 
-- **relative positional attention** (`wr_du` + `rel_logits_proj`, `d_rel=16`) and
-  attention **log-scaling** — the current code has RoPE/ALiBi hooks in their place;
-- **short convolutions** (`*_sconv`, kernel 4) on the attention input, K, V and
-  the MLP input; **QK-norm**; **µP** logit scaling;
-- **fused expert weights** split into per-expert files at conversion time;
-- the vision/audio towers and MTP head (text is served first).
+- **relative positional attention** (`wr_du` + `rel_logits_proj`, `d_rel=16`) +
+  length-dependent **log-scaling** (no RoPE);
+- **short convolutions** (`*_sconv`, kernel 4, internal residual) on K, V,
+  attention output and MLP output; per-head **QK-norm**; **µP** logit scaling;
+- **fused expert weights read natively** — gate/up are **interleaved by row**
+  (`2i`=gate, `2i+1`=up), the subtlety that was corrupting the output until fixed;
+- MoE router (sigmoid + selection bias, logsigmoid-softmax combine, shared
+  experts), GQA with per-layer sliding-window/global attention, tiktoken tokenizer.
 
-The full tensor-level decode and what's reconstructed vs. done is in
+Not served yet: the vision/audio towers and the MTP head (text first); the
+device-resident CUDA engine.
+
+The full tensor-level decode is in
 [INKLING.md](INKLING.md); architecture in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); on-disk layout in
 [docs/MODEL_FORMAT.md](docs/MODEL_FORMAT.md); roadmap in
@@ -180,8 +192,9 @@ The full tensor-level decode and what's reconstructed vs. done is in
   never copied or split. BF16 is dequantized on the fly in the kernels.
 - **Zero external C++ dependencies.** The JSON parser, safetensors reader and
   HTTP server are all in-tree, so `setup.sh` really is self-contained.
-- **Tuning knobs:** `AGA_EXPERT_CACHE` (resident expert slices), `AGA_THREADS`,
-  `AGA_LOG_LEVEL=debug`.
+- **Tuning knobs:** `AGA_RAM_FRACT` (fraction of RAM for the expert cache),
+  `AGA_EXPERT_CACHE` (explicit resident-slice count), `AGA_THREADS`,
+  `AGA_GPU=1` (opt-in MoE offload), `AGA_LOG_LEVEL=debug`.
 
 ## License
 

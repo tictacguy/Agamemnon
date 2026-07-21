@@ -101,6 +101,8 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
     auto tp0 = clock::now();
     feed(ids, /*want_logits=*/true, /*show_prefill=*/true);
     double prefill_s = std::chrono::duration<double>(clock::now() - tp0).count();
+    // Protect the hot working set built up so far from eviction by cold streaming.
+    engine.pin_hot_experts(engine.expert_stats().capacity * 6 / 10);
 
     // Stream the reply.
     std::fprintf(stderr, "Inkling> "); std::fflush(stderr);

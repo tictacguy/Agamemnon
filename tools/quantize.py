@@ -89,6 +89,34 @@ def pack_int4(codes):  # [.., C] even/odd -> [.., C//2] low|high nibble
     return (flat[0::2] | (flat[1::2] << 4)).astype(np.uint8)
 
 
+def quant_int2_group(row2d, gs):
+    """row2d [R,C] f32 -> codes [R,C] uint8[0,3], scale/zero [R, ceil(C/gs)]."""
+    R, C = row2d.shape
+    ng = (C + gs - 1) // gs
+    codes = np.zeros((R, C), np.uint8)
+    scale = np.ones((R, ng), np.float32)
+    zero = np.zeros((R, ng), np.float32)
+    for g in range(ng):
+        lo, hi = g * gs, min((g + 1) * gs, C)
+        blk = row2d[:, lo:hi]
+        wmin = blk.min(1); wmax = blk.max(1)
+        s = (wmax - wmin) / 3.0
+        s = np.where(s == 0, 1.0, s)
+        zp = np.round(-wmin / s)
+        codes[:, lo:hi] = np.clip(np.round(blk / s[:, None] + zp[:, None]), 0, 3).astype(np.uint8)
+        scale[:, g] = s; zero[:, g] = zp
+    return codes, scale, zero
+
+
+def pack_int2(codes):  # [.., C] -> [.., ceil(C/4)] four 2-bit codes per byte
+    flat = codes.reshape(-1).astype(np.uint8)
+    pad = (-flat.size) % 4
+    if pad:
+        flat = np.append(flat, np.zeros(pad, np.uint8))
+    q = flat.reshape(-1, 4)
+    return (q[:, 0] | (q[:, 1] << 2) | (q[:, 2] << 4) | (q[:, 3] << 6)).astype(np.uint8)
+
+
 def quant_int8_row(row2d):
     """row2d [R,C] f32 -> codes int8 [R,C], scale [R] (symmetric per row)."""
     amax = np.max(np.abs(row2d), 1, keepdims=True)
@@ -124,9 +152,17 @@ def quantize_expert_tensor(entry, dtype, gs):
             w = to_f32(entry, read_raw(entry, e * per_expert_bytes, per_expert_bytes)).reshape(R, C)
             c, s = quant_int8_row(w); codes[e] = c; scale[e] = s
         return [("", "I8", codes), (".scale", "F32", scale)]
+    elif dtype == "int2":
+        ng = (C + gs - 1) // gs
+        packed = np.zeros((E, (R * C + 3) // 4), np.uint8)
+        scale = np.zeros((E, R, ng), np.float32); zero = np.zeros((E, R, ng), np.float32)
+        for e in range(E):
+            w = to_f32(entry, read_raw(entry, e * per_expert_bytes, per_expert_bytes)).reshape(R, C)
+            c, s, z = quant_int2_group(w, gs)
+            packed[e] = pack_int2(c); scale[e] = s; zero[e] = z
+        return [("", "U8", packed), (".scale", "F32", scale), (".zero", "F32", zero)]
     else:  # int4
         ng = (C + gs - 1) // gs
-        packed = np.zeros((E, R * C // 2), np.uint8) if (R * C) % 2 == 0 else None
         packed = np.zeros((E, (R * C + 1) // 2), np.uint8)
         scale = np.zeros((E, R, ng), np.float32); zero = np.zeros((E, R, ng), np.float32)
         for e in range(E):
@@ -140,7 +176,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--dtype", default="auto", choices=["auto", "int4", "int8"])
+    ap.add_argument("--dtype", default="auto", choices=["auto", "int2", "int4", "int8"])
     ap.add_argument("--group-size", type=int, default=128)
     args = ap.parse_args()
 
@@ -153,12 +189,21 @@ def main():
             ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         except (ValueError, OSError):
             ram = 64 << 30
-        # experts (bf16) total ~ n_experts * layers * 3*inter*hidden*2
-        H = tcfg["hidden_size"]; I = tcfg.get("intermediate_size")
+        # experts (bf16) total ~ n_experts * layers * 3*inter*hidden*2. Pick the
+        # HIGHEST-precision width whose expert set still fits ~80% of RAM, so the
+        # whole set stays resident (compute-bound) instead of streaming from disk.
+        H = tcfg["hidden_size"]
+        I = tcfg.get("moe_intermediate_size", tcfg.get("intermediate_size"))
         n_moe = tcfg["num_hidden_layers"] - tcfg.get("dense_mlp_idx", 0)
         total_bf16 = tcfg["n_routed_experts"] * n_moe * 3 * I * H * 2
-        dtype = "int4" if total_bf16 > ram * 2 else "int8"
-        print(f"[auto] host RAM ~{ram>>30} GB, experts ~{total_bf16>>30} GB bf16 -> {dtype}")
+        budget = ram * 0.80
+        sizes = {"int8": total_bf16 / 2, "int4": total_bf16 / 4, "int2": total_bf16 / 8}
+        if sizes["int8"] <= budget:     dtype = "int8"   # best quality that fits
+        elif sizes["int4"] <= budget:   dtype = "int4"
+        else:                           dtype = "int2"   # smallest; fit as much as we can
+        print(f"[auto] host RAM ~{ram>>30} GB (budget {budget/2**30:.0f} GB); experts bf16 "
+              f"~{total_bf16>>30} GB -> int8 {sizes['int8']/2**30:.0f} / int4 "
+              f"{sizes['int4']/2**30:.0f} / int2 {sizes['int2']/2**30:.0f} GB -> chose {dtype}")
 
     gs = args.group_size
     os.makedirs(args.out, exist_ok=True)
@@ -199,7 +244,7 @@ def main():
 
     # config + quant manifest + tokenizer passthrough
     shutil.copy(os.path.join(args.src, "config.json"), os.path.join(args.out, "config.json"))
-    json.dump({"expert_qtype": dtype, "group_size": gs if dtype == "int4" else 0},
+    json.dump({"expert_qtype": dtype, "group_size": gs if dtype in ("int4", "int2") else 0},
               open(os.path.join(args.out, "quant.json"), "w"))
     for fn in ("tokenizer_config.json", "generation_config.json", "special_tokens_map.json",
                "chat_template.jinja"):

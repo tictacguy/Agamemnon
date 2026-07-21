@@ -32,6 +32,10 @@ class InferenceEngine {
   virtual ExpertManagerStats expert_stats() const = 0;
   virtual const char* device() const = 0;  // "cpu" | "cuda"
 
+  // Pin the N hottest experts so a burst of cold reads can't evict the working
+  // set the conversation keeps reusing. No-op on backends without paging.
+  virtual void pin_hot_experts(size_t /*n*/) {}
+
   // Loads a model and picks a backend. `device` is "cpu", "cuda", or "auto"
   // (CUDA if built with -DAGA_CUDA and a GPU is present, else CPU).
   static std::unique_ptr<InferenceEngine> load(const std::string& model_dir,

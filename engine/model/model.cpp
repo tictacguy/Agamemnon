@@ -158,7 +158,7 @@ static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
   }
   const int gs = st.expert_group_size();
   const int bits = dtype_bits(qt);
-  const bool grouped = (qt == DType::I4 || qt == DType::NF4);
+  const bool grouped = (qt == DType::I4 || qt == DType::NF4 || qt == DType::I2);
   const SafeTensors::View* w13s = st.find(w13n + ".scale");
   const SafeTensors::View* w2s = st.find(w2n + ".scale");
   const SafeTensors::View* w13z = st.find(w13n + ".zero");

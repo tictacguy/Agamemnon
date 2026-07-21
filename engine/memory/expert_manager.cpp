@@ -91,7 +91,7 @@ ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
   // Quantized (int4/int8) path: slice packed data + per-expert scales/zeros.
   const int gs = st_->expert_group_size();
   const int bits = dtype_bits(qt);
-  const bool grouped = (qt == DType::I4 || qt == DType::NF4);
+  const bool grouped = (qt == DType::I4 || qt == DType::NF4 || qt == DType::I2);
   const SafeTensors::View* w13s = st_->find(w13_name(layer) + ".scale");
   const SafeTensors::View* w2s = st_->find(w2_name(layer) + ".scale");
   const SafeTensors::View* w13z = st_->find(w13_name(layer) + ".zero");
@@ -182,15 +182,19 @@ void ExpertManager::set_pinned(int64_t layer, int64_t expert, bool pinned) {
   if (pinned && !s.resident) { advise(layer, expert, true); s.resident = true; }
 }
 
+// Keep EXACTLY the top-N hottest experts pinned (protected from eviction).
+// Re-pinnable: experts that cool off get unpinned so the hot set can shift as
+// the conversation's topic moves.
 void ExpertManager::pin_hot_experts(size_t top_n) {
   std::vector<std::pair<uint32_t, int64_t>> ranked;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    for (auto& [k, s] : slots_) ranked.emplace_back(s.heat, k);
+    ranked.reserve(slots_.size());
+    for (auto& [k, s] : slots_) { ranked.emplace_back(s.heat, k); s.pinned = false; }
   }
-  std::partial_sort(ranked.begin(), ranked.begin() + std::min(top_n, ranked.size()),
-                    ranked.end(), std::greater<>());
-  for (size_t i = 0; i < std::min(top_n, ranked.size()); ++i)
+  const size_t n = std::min(top_n, ranked.size());
+  std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end(), std::greater<>());
+  for (size_t i = 0; i < n; ++i)
     set_pinned(ranked[i].second / cfg_.n_routed_experts,
                ranked[i].second % cfg_.n_routed_experts, true);
 }
@@ -200,7 +204,9 @@ ExpertManagerStats ExpertManager::stats() const {
   ExpertManagerStats s = stats_;
   s.resident = 0; s.pinned = 0;
   for (auto& [k, sl] : slots_) { if (sl.resident) ++s.resident; if (sl.pinned) ++s.pinned; }
-  const size_t per = dtype_storage_bytes(cfg_.weight_dtype, (size_t)3 * inter_ * hidden_);
+  const DType wdt = st_->expert_quant_dtype() == DType::Unknown ? cfg_.weight_dtype
+                                                                : st_->expert_quant_dtype();
+  const size_t per = dtype_storage_bytes(wdt, (size_t)3 * inter_ * hidden_);
   s.resident_bytes = s.resident * per;
   return s;
 }

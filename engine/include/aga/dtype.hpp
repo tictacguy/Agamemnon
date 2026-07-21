@@ -16,6 +16,7 @@ enum class DType : uint8_t {
   F8_E4M3,  // 1-4-3 float8
   I8,       // symmetric int8 (per-tensor or per-row scale)
   I4,       // packed int4, two per byte (per-group scale)
+  I2,       // packed int2, four per byte (per-group scale + zero)
   NF4,      // 4-bit normal-float (QLoRA-style), packed two per byte
   Unknown
 };
@@ -30,13 +31,14 @@ inline int dtype_bits(DType d) {
     case DType::F8_E4M3: return 8;
     case DType::I8:      return 8;
     case DType::I4:      return 4;
+    case DType::I2:      return 2;
     case DType::NF4:     return 4;
     default:             return 0;
   }
 }
 
 inline bool dtype_is_quantized(DType d) {
-  return d == DType::F8_E4M3 || d == DType::I8 || d == DType::I4 || d == DType::NF4;
+  return d == DType::F8_E4M3 || d == DType::I8 || d == DType::I4 || d == DType::I2 || d == DType::NF4;
 }
 
 // Bytes needed to store `n` elements of dtype `d` (rounds 4-bit up to whole bytes).

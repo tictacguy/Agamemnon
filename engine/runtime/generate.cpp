@@ -39,6 +39,10 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
            std::chrono::duration<double>(clock::now() - t0).count());
   result.prompt_tokens = static_cast<int>(N);
 
+  // Pin the hot working set established by the prompt so streaming cold experts
+  // can't evict it (protects ~60% of the cache; the rest stays free to churn).
+  engine.pin_hot_experts(engine.expert_stats().capacity * 6 / 10);
+
   auto is_stop = [&](int id) {
     if (id == tok.eos_id()) return true;
     if (cfg.eos_token_id >= 0 && id == static_cast<int>(cfg.eos_token_id)) return true;

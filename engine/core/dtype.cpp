@@ -9,6 +9,7 @@ DType dtype_from_string(std::string_view s) {
   if (s == "f8_e4m3" || s == "fp8" || s == "f8") return DType::F8_E4M3;
   if (s == "i8" || s == "int8") return DType::I8;
   if (s == "i4" || s == "int4") return DType::I4;
+  if (s == "i2" || s == "int2") return DType::I2;
   if (s == "nf4") return DType::NF4;
   return DType::Unknown;
 }
@@ -21,6 +22,7 @@ const char* dtype_to_string(DType d) {
     case DType::F8_E4M3: return "f8_e4m3";
     case DType::I8:      return "i8";
     case DType::I4:      return "i4";
+    case DType::I2:      return "i2";
     case DType::NF4:     return "nf4";
     default:             return "unknown";
   }

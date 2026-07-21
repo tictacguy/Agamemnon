@@ -223,6 +223,26 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
       }
       break;
     }
+    case DType::I2: {
+      // Four 2-bit codes per byte (per-group scale + zero). Scalar path.
+      const uint8_t* w = W.data + rr * ((cols + 3) / 4);
+      const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
+      const int64_t n_groups = (cols + gs - 1) / gs;
+      const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* zeros = W.zeros ? W.zeros + rr * n_groups : nullptr;
+      for (int64_t g = 0; g < n_groups; ++g) {
+        const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
+        const float scale = scales ? scales[g] : 1.0f;
+        const float zp = zeros ? zeros[g] : 0.0f;
+        double gacc = 0.0;
+        for (int64_t k = lo; k < hi; ++k) {
+          uint8_t code = (w[k >> 2] >> (2 * (k & 3))) & 0x3;
+          gacc += (static_cast<float>(code) - zp) * x[k];
+        }
+        acc += gacc * scale;
+      }
+      break;
+    }
     default:
       break;
   }
@@ -294,6 +314,21 @@ void dequant_row(const WeightRef& W, int64_t r, float* out) {
           const float zp = zeros ? zeros[g] : 0.0f;
           out[k] = (static_cast<float>(code) - zp) * scale;
         }
+      }
+      break;
+    }
+    case DType::I2: {
+      const uint8_t* w = W.data + rr * ((cols + 3) / 4);
+      const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
+      const int64_t n_groups = (cols + gs - 1) / gs;
+      const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* zeros = W.zeros ? W.zeros + rr * n_groups : nullptr;
+      for (int64_t k = 0; k < cols; ++k) {
+        uint8_t code = (w[k >> 2] >> (2 * (k & 3))) & 0x3;
+        const int g = static_cast<int>(k / gs);
+        const float scale = scales ? scales[g] : 1.0f;
+        const float zp = zeros ? zeros[g] : 0.0f;
+        out[k] = (static_cast<float>(code) - zp) * scale;
       }
       break;
     }

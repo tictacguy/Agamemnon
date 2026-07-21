@@ -30,6 +30,7 @@ class CpuEngine : public InferenceEngine {
   int64_t max_context() const override { return seq_ ? seq_->max_context() : 0; }
   ExpertManagerStats expert_stats() const override { return model_->experts().stats(); }
   const char* device() const override { return "cpu"; }
+  void pin_hot_experts(size_t n) override { model_->experts().pin_hot_experts(n); }
 
  private:
   std::unique_ptr<Model> model_;
