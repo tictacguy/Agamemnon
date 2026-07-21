@@ -45,10 +45,18 @@ silently corrupts every FFN; it was the original word-salad bug.)
 `tools/quantize.py` writes a second native checkpoint whose **expert** tensors are
 quantized (attention/norms/embeddings stay bf16), plus a `quant.json`
 (`{"expert_qtype": "int4", "group_size": 128}`). The reader picks it up
-automatically. int4/int2 are packed (2/4 codes per byte) with a per-group scale +
-zero-point; int8 is per-row symmetric. `--dtype auto` selects the highest
-precision whose whole expert set fits ~80% of RAM (int8 → int4 → int2), so the
-model stays resident and decode becomes compute-bound instead of disk-bound.
+automatically:
+- **int8** — per-row symmetric.
+- **int4** — packed 2 codes/byte, uniform, per-group scale + zero-point.
+- **int2** — packed 4 codes/byte, **NF2**: a fixed non-uniform codebook (the
+  MSE-optimal Lloyd-Max 4 levels for a Gaussian) with a per-group *std* scale and
+  no zero-point. Weights are ~Gaussian, so this beats a uniform 2-bit grid
+  (~34% vs ~49% mean recon error) and stores less. The codebook `kI2[]`
+  (`ops_cpu.cpp`) and the quantizer's decision boundaries must stay in sync.
+
+`--dtype auto` selects the highest precision whose whole expert set fits ~80% of
+RAM (int8 → int4 → int2), so the model stays resident and decode becomes
+compute-bound instead of disk-bound.
 
 ## Tensor names (Inkling)
 

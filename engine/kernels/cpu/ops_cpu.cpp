@@ -143,6 +143,12 @@ static const float kNF4[16] = {
      0.0795803f,     0.1609302f,    0.2461123f,    0.3379152f,
      0.4407098f,     0.5626170f,    0.7229568f,    1.0f};
 
+// I2 code -> level: the MSE-optimal (Lloyd-Max) 4-level quantizer for a unit
+// Gaussian. Weights are ~Gaussian, so scaling this by a per-group std beats a
+// uniform min-max grid at 2 bits (~34% vs ~49% mean recon error). The quantizer
+// (tools/quantize.py) must use the matching decision boundaries {-.9816,0,.9816}.
+static const float kI2[4] = {-1.5104f, -0.4528f, 0.4528f, 1.5104f};
+
 // ---------------------------------------------------------------------------
 // Fused dequant + dot: returns dot(W.row(r), x)
 // ---------------------------------------------------------------------------
@@ -224,20 +230,18 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
       break;
     }
     case DType::I2: {
-      // Four 2-bit codes per byte (per-group scale + zero). Scalar path.
+      // Four 2-bit codes per byte; non-uniform NF2 codebook + per-group scale.
       const uint8_t* w = W.data + rr * ((cols + 3) / 4);
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
       const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
-      const float* zeros = W.zeros ? W.zeros + rr * n_groups : nullptr;
       for (int64_t g = 0; g < n_groups; ++g) {
         const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
         const float scale = scales ? scales[g] : 1.0f;
-        const float zp = zeros ? zeros[g] : 0.0f;
         double gacc = 0.0;
         for (int64_t k = lo; k < hi; ++k) {
           uint8_t code = (w[k >> 2] >> (2 * (k & 3))) & 0x3;
-          gacc += (static_cast<float>(code) - zp) * x[k];
+          gacc += kI2[code] * x[k];
         }
         acc += gacc * scale;
       }
@@ -322,13 +326,11 @@ void dequant_row(const WeightRef& W, int64_t r, float* out) {
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
       const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
-      const float* zeros = W.zeros ? W.zeros + rr * n_groups : nullptr;
       for (int64_t k = 0; k < cols; ++k) {
         uint8_t code = (w[k >> 2] >> (2 * (k & 3))) & 0x3;
         const int g = static_cast<int>(k / gs);
         const float scale = scales ? scales[g] : 1.0f;
-        const float zp = zeros ? zeros[g] : 0.0f;
-        out[k] = (static_cast<float>(code) - zp) * scale;
+        out[k] = kI2[code] * scale;
       }
       break;
     }

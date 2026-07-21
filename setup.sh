@@ -162,21 +162,33 @@ fi
 MODEL="$SRC"
 ui ok "found native checkpoint (BF16, no conversion needed): $MODEL"
 
-# Offer hardware-driven quantization: on hosts where the model dwarfs RAM,
-# int4 experts stream ~4x faster. One-time, ~500 GB output.
-QDIR="$ROOT/models/inkling-int4"
-if [ -f "$QDIR/quant.json" ]; then
-  MODEL="$QDIR"; ui ok "using existing int4 model: $MODEL"
+# Offer hardware-driven quantization: only the experts are quantized (they are
+# what streams). --dtype auto picks the highest precision that fits your RAM
+# (int8 -> int4 -> int2). Each width is a separate one-time checkpoint.
+I8DIR="$ROOT/models/inkling-int8"
+I4DIR="$ROOT/models/inkling-int4"
+I2DIR="$ROOT/models/inkling-int2"
+if [ -f "$I4DIR/quant.json" ]; then
+  MODEL="$I4DIR"; ui ok "using existing int4 model: $MODEL"
+elif [ -f "$I2DIR/quant.json" ]; then
+  MODEL="$I2DIR"; ui ok "using existing int2 model: $MODEL"
 elif [ "$RAM_GB" -lt 1100 ]; then
-  ui panel "Throughput" "Your ${RAM_GB} GB RAM is far smaller than Inkling (~2 TB). Quantizing experts to int4 makes them ~4x smaller -> ~4x less disk I/O per token. One-time (~500 GB output)."
-  if [ "$(ask 'Quantize experts to int4 now? (y/n)' y)" = "y" ]; then
-    "$PY" tools/quantize.py --src "$MODEL" --out "$QDIR" --dtype auto
-    MODEL="$QDIR"; ui ok "serving quantized int4 model: $MODEL"
+  ui panel "Throughput" "Your ${RAM_GB} GB RAM is smaller than Inkling (~1.9 TB bf16). Quantizing the experts makes them fit better and stream less. 'auto' picks the highest precision that fits your RAM (int8/int4/int2)."
+  if [ "$(ask 'Quantize experts now (auto width)? (y/n)' y)" = "y" ]; then
+    "$PY" tools/quantize.py --src "$MODEL" --out "$I4DIR" --dtype auto
+    # auto may have written int8/int2 instead; use whatever now has a quant.json
+    for d in "$I4DIR" "$I8DIR" "$I2DIR"; do [ -f "$d/quant.json" ] && MODEL="$d"; done
+    ui ok "serving quantized model: $MODEL"
   fi
 fi
+
+# Show the explicit per-width commands so users can build any tier on demand
+# (e.g. an int2 checkpoint for the fullspeed profile, int8 for max quality).
+ui panel "Quantize to any width (one-time each)" \
+"# int8  (~2x smaller, best quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int8 --dtype int8\n# int4  (~4x smaller, balanced)\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype int4\n# int2  (~8x smaller, fits RAM/fastest, lower quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int2 --dtype int2\n# or let it choose from your RAM:\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype auto\n\n# 'agamemnon chat --profile fullspeed' auto-quantizes int2 if it is missing."
 
 # ---------------------------------------------------------------------------
 ui step "6/6" "Ready"
 # ---------------------------------------------------------------------------
-# $MODEL = fast (int4 if quantized, else bf16); $SRC = bf16 for fullquality.
+# $MODEL = fast (quantized if present, else bf16); $SRC = bf16 for fullquality.
 ui done "$MODEL" "$PORT" "$SRC"

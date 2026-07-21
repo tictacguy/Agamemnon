@@ -89,23 +89,28 @@ def pack_int4(codes):  # [.., C] even/odd -> [.., C//2] low|high nibble
     return (flat[0::2] | (flat[1::2] << 4)).astype(np.uint8)
 
 
+# NF2: MSE-optimal (Lloyd-Max) 4-level codebook for a unit Gaussian + its decision
+# boundaries. Must match kI2[] in engine/kernels/cpu/ops_cpu.cpp. Weights are
+# ~Gaussian, so a per-group std scale + this codebook beats uniform min-max at
+# 2 bits (~34% vs ~49% mean recon error). Only the scale is stored (no zero).
+NF2_CODEBOOK = np.array([-1.5104, -0.4528, 0.4528, 1.5104], np.float32)
+NF2_BOUNDS = np.array([-0.9816, 0.0, 0.9816], np.float32)
+
+
 def quant_int2_group(row2d, gs):
-    """row2d [R,C] f32 -> codes [R,C] uint8[0,3], scale/zero [R, ceil(C/gs)]."""
+    """row2d [R,C] f32 -> codes [R,C] uint8[0,3] (NF2), scale [R, ceil(C/gs)]."""
     R, C = row2d.shape
     ng = (C + gs - 1) // gs
     codes = np.zeros((R, C), np.uint8)
     scale = np.ones((R, ng), np.float32)
-    zero = np.zeros((R, ng), np.float32)
     for g in range(ng):
         lo, hi = g * gs, min((g + 1) * gs, C)
         blk = row2d[:, lo:hi]
-        wmin = blk.min(1); wmax = blk.max(1)
-        s = (wmax - wmin) / 3.0
-        s = np.where(s == 0, 1.0, s)
-        zp = np.round(-wmin / s)
-        codes[:, lo:hi] = np.clip(np.round(blk / s[:, None] + zp[:, None]), 0, 3).astype(np.uint8)
-        scale[:, g] = s; zero[:, g] = zp
-    return codes, scale, zero
+        s = blk.std(1)                       # per-row scale for this group
+        s = np.where(s == 0, 1.0, s).astype(np.float32)
+        codes[:, lo:hi] = np.digitize(blk / s[:, None], NF2_BOUNDS).astype(np.uint8)
+        scale[:, g] = s
+    return codes, scale
 
 
 def pack_int2(codes):  # [.., C] -> [.., ceil(C/4)] four 2-bit codes per byte
@@ -155,12 +160,12 @@ def quantize_expert_tensor(entry, dtype, gs):
     elif dtype == "int2":
         ng = (C + gs - 1) // gs
         packed = np.zeros((E, (R * C + 3) // 4), np.uint8)
-        scale = np.zeros((E, R, ng), np.float32); zero = np.zeros((E, R, ng), np.float32)
+        scale = np.zeros((E, R, ng), np.float32)  # NF2: fixed codebook, scale only
         for e in range(E):
             w = to_f32(entry, read_raw(entry, e * per_expert_bytes, per_expert_bytes)).reshape(R, C)
-            c, s, z = quant_int2_group(w, gs)
-            packed[e] = pack_int2(c); scale[e] = s; zero[e] = z
-        return [("", "U8", packed), (".scale", "F32", scale), (".zero", "F32", zero)]
+            c, s = quant_int2_group(w, gs)
+            packed[e] = pack_int2(c); scale[e] = s
+        return [("", "U8", packed), (".scale", "F32", scale)]
     else:  # int4
         ng = (C + gs - 1) // gs
         packed = np.zeros((E, (R * C + 1) // 2), np.uint8)

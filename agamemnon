@@ -8,7 +8,8 @@
 #
 # `chat` opens an interactive REPL (streams the reply, prints per-turn timing +
 # throughput). The model checkpoint is resolved from the profile unless --model
-# is given: fullquality -> bf16 checkpoint, otherwise the int4 one.
+# is given (fullspeed->int2, balanced->int4, fullquality->bf16); a missing
+# quantized checkpoint is built on demand from the bf16 source.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
@@ -26,26 +27,57 @@ ensure_built() {
   fi
 }
 
-# Resolve a model dir for a profile if the user didn't pass --model. Preference:
-#   fullspeed   -> int2 (fits RAM, fastest) > int4 > bf16
-#   balanced    -> int4 (quality at speed)  > int2 > bf16
-#   fullquality -> bf16 (max precision)      > int4 > int2
+PYBIN() { [ -x "$ROOT/.venv/bin/python" ] && echo "$ROOT/.venv/bin/python" || echo python3; }
+
+find_bf16() {
+  if [ -n "${AGA_SRC:-}" ]; then echo "$AGA_SRC"; return; fi
+  "$(PYBIN)" "$ROOT/tools/find_inkling.py" 2>/dev/null || true
+}
+
+# Quantize the bf16 source into `out` at `dt`. stdout stays clean (the model
+# path) — all progress goes to stderr.
+quantize_to() {  # $1=out  $2=dtype  $3=bf16src
+  local out="$1" dt="$2" src="$3"
+  [ -n "$src" ] && [ -f "$src/config.json" ] || die "need a bf16 checkpoint to quantize (set AGA_SRC or run ./setup.sh)"
+  echo "agamemnon: quantizing $src -> $out ($dt). One-time, streaming; this can take a while." >&2
+  "$(PYBIN)" -m pip install -q numpy >/dev/null 2>&1 || true
+  "$(PYBIN)" "$ROOT/tools/quantize.py" --src "$src" --out "$out" --dtype "$dt" >&2 || die "quantization failed"
+}
+
+# Resolve a model dir for a profile if the user didn't pass --model. Each profile
+# has a preferred quantization; if that checkpoint is missing we offer to build it
+# from the bf16 source (auto-yes with AGA_YES=1), else fall back to what exists.
+#   fullspeed -> int2   balanced -> int4   fullquality -> bf16
 resolve_model() {  # $1 = profile
   local profile="$1"
   local int2="${AGA_INT2:-$ROOT/models/inkling-int2}"
   local int4="${AGA_INT4:-$ROOT/models/inkling-int4}"
-  local bf16="${AGA_SRC:-}"
-  if [ -z "$bf16" ]; then
-    bf16="$("$ROOT/.venv/bin/python" "$ROOT/tools/find_inkling.py" 2>/dev/null || \
-            python3 "$ROOT/tools/find_inkling.py" 2>/dev/null || true)"
-  fi
-  local order
+  local want dt order
   case "$profile" in
-    fullspeed)   order="$int2 $int4 $bf16" ;;
-    fullquality) order="$bf16 $int4 $int2" ;;
-    *)           order="$int4 $int2 $bf16" ;;
+    fullspeed)   want="$int2"; dt="int2"; order="$int2 $int4" ;;
+    fullquality) want="";      dt="";     order="" ;;   # bf16 handled below
+    *)           want="$int4"; dt="int4"; order="$int4 $int2" ;;
   esac
-  for m in $order; do
+  local bf16; bf16="$(find_bf16)"
+  if [ "$profile" = "fullquality" ]; then
+    [ -n "$bf16" ] && [ -f "$bf16/config.json" ] && { echo "$bf16"; return; }
+    for m in "$int4" "$int2"; do [ -f "$m/config.json" ] && { echo "$m"; return; }; done
+    die "no model found. Run ./setup.sh."
+  fi
+  # preferred quant present?
+  [ -f "$want/config.json" ] && { echo "$want"; return; }
+  # not present -> build it from bf16 if we can
+  if [ -n "$bf16" ] && [ -f "$bf16/config.json" ]; then
+    local ans="y"
+    if [ "${AGA_YES:-0}" != "1" ]; then
+      printf "agamemnon: profile '%s' wants a %s checkpoint (%s) which is missing.\n  Quantize it now from %s? [Y/n] " \
+        "$profile" "$dt" "$want" "$bf16" >&2
+      read -r ans </dev/tty || ans="y"; ans="${ans:-y}"
+    fi
+    case "$ans" in [Nn]*) : ;; *) quantize_to "$want" "$dt" "$bf16"; echo "$want"; return ;; esac
+  fi
+  # fall back to any other quantized checkpoint that exists
+  for m in $order "$bf16"; do
     [ -n "$m" ] && [ -f "$m/config.json" ] && { echo "$m"; return; }
   done
   die "no model found. Run ./setup.sh, or pass --model DIR."
@@ -70,12 +102,12 @@ case "$cmd" in
   chat)
     ensure_built; parse_common "$@"
     echo "agamemnon: chat  profile=$PROFILE  model=$MODEL" >&2
-    exec "$RUN" --model "$MODEL" --profile "$PROFILE" --chat "${REST[@]}"
+    exec "$RUN" --model "$MODEL" --profile "$PROFILE" --chat ${REST[@]+"${REST[@]}"}
     ;;
   serve)
     ensure_built; parse_common "$@"
     echo "agamemnon: serve profile=$PROFILE  model=$MODEL" >&2
-    exec "$SERVE" --model "$MODEL" --profile "$PROFILE" "${REST[@]}"
+    exec "$SERVE" --model "$MODEL" --profile "$PROFILE" ${REST[@]+"${REST[@]}"}
     ;;
   setup)
     exec "$ROOT/setup.sh" "$@"
@@ -91,9 +123,9 @@ agamemnon — run Inkling locally
                   start the OpenAI-compatible HTTP server.
   agamemnon setup one-command wizard (build, get model, quantize, print commands).
 
-Profiles: fullspeed (max tok/s, int4 + GPU), balanced (int4, default),
-          fullquality (bf16, max precision). The model dir is auto-resolved
-          from the profile unless --model is given.
+Profiles: fullspeed (int2, fits RAM, fastest), balanced (int4, default),
+          fullquality (bf16, max precision). The checkpoint is auto-resolved
+          from the profile; a missing quantized tier is built on demand.
 EOF
     [ -z "$cmd" ] && exit 1 || exit 0
     ;;
