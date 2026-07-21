@@ -11,7 +11,15 @@
 # is given (fullspeed->int2, balanced->int4, fullquality->bf16); a missing
 # quantized checkpoint is built on demand from the bf16 source.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+# Resolve symlinks so `ROOT` is the repo, not wherever the launcher is symlinked
+# (e.g. /usr/local/bin/agamemnon -> …/Agamemnon/agamemnon).
+SOURCE="$0"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in /*) ;; *) SOURCE="$DIR/$SOURCE" ;; esac
+done
+ROOT="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 cd "$ROOT"
 
 RUN="$ROOT/build/aga-run"
