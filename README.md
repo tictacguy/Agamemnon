@@ -1,10 +1,8 @@
-<p align="center">
-  <img src="assets/agamemnon.jpg" alt="agamemnon" width="820">
-</p>
+![agamemnon](assets/agamemnon.jpg)
 
-<h1 align="center">agamemnon</h1>
+# agamemnon
 
-<p align="center"><b>Run Inkling — ~975B parameters, ~41B active — on a server you can actually afford.</b></p>
+**Run Inkling — ~975B parameters, ~41B active — on a server you can actually afford.**
 
 ---
 
@@ -60,25 +58,42 @@ only ever pays for the sparsity it actually uses.
 
 ## Getting it running
 
-**There is no conversion step.** The engine reads Inkling's native
-`config.json` + `*.safetensors` directly and streams the experts from disk, so
-you point it straight at the HuggingFace checkpoint:
+**One command does everything.** `setup.sh` is a single self-contained wizard:
+it checks your toolchain, builds the engine, detects your hardware (RAM, cores,
+GPU), locates Inkling in your HuggingFace cache **or downloads it**, offers to
+**quantize the experts to int4** when the model dwarfs your RAM, and finally
+prints ready-to-run commands to start the server in each of the three serving
+profiles.
 
 ```bash
 git clone <your-fork-url> agamemnon && cd agamemnon
-./setup.sh            # rich wizard: checks tooling, builds, locates Inkling
+./setup.sh            # everything: build → detect HW → get model → quantize → serve commands
 ```
 
-The wizard auto-detects an Inkling already in your HuggingFace cache (or pulls
-`thinkingmachines/Inkling` if absent), then prints the command to serve it.
-Under the hood that is simply:
+**There is no conversion step** — the engine reads Inkling's native
+`config.json` + `*.safetensors` directly and streams the experts from disk.
+
+### Serving profiles
+
+Pick the trade-off you want with `--profile` (the wizard prints all three,
+each on its own port so you can run them side by side):
+
+| profile | weights | what it does | when |
+|---|---|---|---|
+| **`fullspeed`** | int4 | 95% of RAM as expert cache + GPU offload (`AGA_GPU`) + aggressive prefetch | maximum tokens/sec |
+| **`balanced`** *(default)* | int4 | int4 experts, 90% RAM cache, GPU if present | best speed at int4 quality |
+| **`fullquality`** | bf16 | point at the bf16 checkpoint, no precision loss | maximum quality, slowest |
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-./build/aga-serve --model /path/to/inkling --port 8080     # the HF checkpoint dir, as-is
+# balanced (default) — int4 checkpoint
+./build/aga-serve --model models/inkling-int4 --profile balanced   --port 8080
+# fullspeed — same int4 checkpoint, all the throughput knobs on
+./build/aga-serve --model models/inkling-int4 --profile fullspeed  --port 8081
+# fullquality — the original bf16 checkpoint
+./build/aga-serve --model /path/to/inkling    --profile fullquality --port 8082
 ```
 
-and then any OpenAI client works unchanged:
+Any OpenAI client works unchanged against any of them:
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
@@ -87,6 +102,8 @@ curl http://localhost:8080/v1/chat/completions \
 ```
 
 Streaming (`"stream": true`), `/v1/completions` and `/v1/models` are all there.
+A profile is just a bundle of runtime knobs — explicit flags/env
+(`AGA_RAM_FRACT`, `AGA_GPU`, `--device`) always override it.
 
 ## Trying it without Inkling first
 

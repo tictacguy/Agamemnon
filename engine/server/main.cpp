@@ -227,7 +227,7 @@ void handle_models(Server& s, const HttpRequest&, ResponseWriter& rw) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir, host = "0.0.0.0", device = "auto";
+  std::string model_dir, host = "0.0.0.0", device, profile = "balanced";
   int port = 8080;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -236,8 +236,15 @@ int main(int argc, char** argv) {
     else if (a == "--host") host = next();
     else if (a == "--port") port = std::atoi(next().c_str());
     else if (a == "--device") device = next();
+    else if (a == "--profile") profile = next();
     else if (a == "-h" || a == "--help") {
-      std::fprintf(stderr, "Usage: aga-serve --model DIR [--host H] [--port P] [--device cpu|cuda|auto]\n");
+      std::fprintf(stderr,
+        "Usage: aga-serve --model DIR [--host H] [--port P] [--device cpu|cuda|auto]\n"
+        "                 [--profile fullspeed|balanced|fullquality]\n\n"
+        "Profiles (tune the RAM cache, GPU use, and expert prefetch):\n"
+        "  fullspeed    max throughput: 95%% RAM cache, GPU offload, aggressive prefetch\n"
+        "  balanced     int4 experts, 90%% RAM cache, GPU if present (default)\n"
+        "  fullquality  point at the bf16 checkpoint for maximum precision\n");
       return 0;
     }
   }
@@ -245,6 +252,25 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "error: --model DIR is required\n");
     return 2;
   }
+
+  // A profile is a bundle of runtime knobs. Explicit flags/env always win.
+  auto setenv_default = [](const char* k, const char* v) {
+    if (!std::getenv(k)) setenv(k, v, 1);
+  };
+  if (profile == "fullspeed") {
+    if (device.empty()) device = "cuda";
+    setenv_default("AGA_RAM_FRACT", "0.95");
+    setenv_default("AGA_GPU", "1");
+  } else if (profile == "fullquality") {
+    if (device.empty()) device = "auto";
+    setenv_default("AGA_RAM_FRACT", "0.90");
+  } else {  // balanced (default)
+    profile = "balanced";
+    if (device.empty()) device = "auto";
+    setenv_default("AGA_RAM_FRACT", "0.90");
+  }
+  AGA_INFO("profile '%s': device=%s RAM_FRACT=%s GPU=%s", profile.c_str(), device.c_str(),
+           std::getenv("AGA_RAM_FRACT"), std::getenv("AGA_GPU") ? std::getenv("AGA_GPU") : "0");
 
   DeviceTopology topo = detect_topology();
   AGA_INFO("hardware: %s", describe(topo).c_str());

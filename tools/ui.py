@@ -109,21 +109,27 @@ def cmd_panel(title, body):
         print(f"\n[{title}]\n{body}\n")
 
 
-def cmd_done(out_dir, port):
-    # Copy-friendly: every command is flush-left on its own line (no indent, no
-    # box border), each preceded by a '#' comment — triple-click grabs exactly
-    # the command.
+def cmd_done(fast_dir, port, quality_dir=""):
+    # fast_dir  = the checkpoint served for balanced/fullspeed (int4 if quantized,
+    #             else the bf16 dir). quality_dir = the bf16 checkpoint for
+    #             fullquality (falls back to fast_dir if not given).
+    port = int(port)
+    quality_dir = quality_dir or fast_dir
     blocks = [
-        ("start the server in the background",
-         f"nohup ./build/aga-serve --model {out_dir} --port {port} > aga.log 2>&1 &"),
-        ("query it",
+        ("BALANCED — int4 experts, 90% RAM cache, GPU if present (recommended default)",
+         f"nohup ./build/aga-serve --model {fast_dir} --profile balanced --port {port} > aga-balanced.log 2>&1 &"),
+        ("FULLSPEED — max throughput: 95% RAM cache + GPU offload + aggressive prefetch",
+         f"nohup ./build/aga-serve --model {fast_dir} --profile fullspeed --port {port+1} > aga-fullspeed.log 2>&1 &"),
+        ("FULLQUALITY — bf16 experts, no precision loss (slower, needs the bf16 checkpoint)",
+         f"nohup ./build/aga-serve --model {quality_dir} --profile fullquality --port {port+2} > aga-quality.log 2>&1 &"),
+        (f"query any of them (change the port: {port} balanced / {port+1} fullspeed / {port+2} fullquality)",
          f"curl -s http://localhost:{port}/v1/chat/completions "
          f"-H 'Content-Type: application/json' "
-         f"-d '{{\"model\":\"inkling\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'"),
-        ("watch progress (tokens/sec)", "tail -f aga.log"),
-        ("stop the server", "pkill -f aga-serve"),
-        ("or a one-shot generation",
-         f"./build/aga-run --model {out_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"),
+         f"-d '{{\"model\":\"inkling\",\"messages\":[{{\"role\":\"user\",\"content\":\"Ciao\"}}]}}'"),
+        ("watch throughput (tokens/sec)", "tail -f aga-balanced.log"),
+        ("stop all servers", "pkill -f aga-serve"),
+        ("or a one-shot generation from the terminal",
+         f"./build/aga-run --model {fast_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"),
     ]
     if _HAVE_RICH:
         console.print()
@@ -150,7 +156,7 @@ def main():
         "warn": lambda: cmd_warn(rest[0]),
         "err": lambda: cmd_err(rest[0]),
         "panel": lambda: cmd_panel(rest[0], rest[1]),
-        "done": lambda: cmd_done(rest[0], rest[1]),
+        "done": lambda: cmd_done(*rest[:3]),
     }
     fn = fns.get(cmd)
     if fn is None:

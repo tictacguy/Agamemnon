@@ -167,4 +167,5 @@ fi
 # ---------------------------------------------------------------------------
 ui step "6/6" "Ready"
 # ---------------------------------------------------------------------------
-ui done "$MODEL" "$PORT"
+# $MODEL = fast (int4 if quantized, else bf16); $SRC = bf16 for fullquality.
+ui done "$MODEL" "$PORT" "$SRC"

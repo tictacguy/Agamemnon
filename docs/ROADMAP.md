@@ -30,10 +30,19 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
 - [x] Config decode, layer schedule (dense 0–1, MoE 2–65), sliding/global +
       per-layer KV heads, sigmoid routing + selection bias + shared experts, µP.
 - [x] `rich` + `rich-pixels` setup wizard (renders the model art in-terminal).
-- [ ] Relative positional attention (`wr_du` + `rel_logits_proj`).
-- [ ] Short convolutions (`*_sconv`), QK-norm, attention log-scaling.
-- [ ] tiktoken tokenizer loader (o200k-style, ~201k vocab) + chat template.
-- [ ] Re-port the CUDA backend onto the native loader.
+- [x] Relative positional attention (`wr_du` + `rel_logits_proj`).
+- [x] Short convolutions (`*_sconv`), QK-norm, attention log-scaling.
+- [x] tiktoken tokenizer loader (o200k-style, ~201k vocab) + chat template.
+- [x] **Interleaved fused gate/up** (`w13`): dense MLP, shared + routed experts all
+      store gate/up interleaved by row (2i=gate, 2i+1=up), not block-concatenated.
+      This was the root cause of incoherent output; `WeightRef.row_stride=2` fixes it.
+- [x] **Forward verified end-to-end** against `InklingForConditionalGeneration`
+      (transformers): layer-0/1 activations match bit-for-bit; coherent generation.
+- [x] **Serving profiles** (`--profile fullspeed|balanced|fullquality`) + one-command
+      `setup.sh` (download → hardware-aware int4 quant → per-profile serve commands).
+- [x] **Cross-token expert prefetch**: whole-forward async readahead of the previous
+      token's per-layer expert picks, overlapping expert I/O with compute.
+- [ ] Re-port the CUDA backend onto the native loader (+ `row_stride` in GPU MoE).
 - [ ] Vision / audio input (text-only served first).
 
 ## V2 — CUDA backend
