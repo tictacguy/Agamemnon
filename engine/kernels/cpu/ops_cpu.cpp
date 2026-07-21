@@ -148,30 +148,31 @@ static const float kNF4[16] = {
 // ---------------------------------------------------------------------------
 static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
   const int64_t cols = W.cols;
+  const int64_t rr = r * (W.row_stride > 0 ? W.row_stride : 1);  // storage row (interleaved-aware)
   double acc = 0.0;
   switch (W.dtype) {
     case DType::F32: {
-      const float* w = reinterpret_cast<const float*>(W.data) + r * cols;
+      const float* w = reinterpret_cast<const float*>(W.data) + rr * cols;
       for (int64_t k = 0; k < cols; ++k) acc += static_cast<double>(w[k]) * x[k];
       break;
     }
     case DType::F16: {
-      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + rr * cols;
       for (int64_t k = 0; k < cols; ++k) acc += f16_to_f32(w[k]) * x[k];
       break;
     }
     case DType::BF16: {
-      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + rr * cols;
       for (int64_t k = 0; k < cols; ++k) acc += bf16_to_f32(w[k]) * x[k];
       break;
     }
     case DType::F8_E4M3: {
-      const uint8_t* w = W.data + r * cols;
+      const uint8_t* w = W.data + rr * cols;
       for (int64_t k = 0; k < cols; ++k) acc += f8_e4m3_to_f32(w[k]) * x[k];
       break;
     }
     case DType::I8: {
-      const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + r * cols;
+      const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + rr * cols;
       const float scale = W.scales ? W.scales[r] : 1.0f;
       for (int64_t k = 0; k < cols; ++k) acc += (static_cast<float>(w[k]) * scale) * x[k];
       break;
@@ -182,7 +183,7 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
       // Group-major loop: the scale/zero and the group index are hoisted out of
       // the inner loop (the per-element `k/gs` division and scale lookup were the
       // int4 hot-path bottleneck), and two nibbles are unpacked per byte.
-      const uint8_t* w = W.data + r * ((cols + 1) / 2);
+      const uint8_t* w = W.data + rr * ((cols + 1) / 2);
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
       const float* scales = W.scales ? W.scales + r * n_groups : nullptr;
@@ -247,36 +248,37 @@ void linear(const WeightRef& W, const float* x, float* y) {
 
 void dequant_row(const WeightRef& W, int64_t r, float* out) {
   const int64_t cols = W.cols;
+  const int64_t rr = r * (W.row_stride > 0 ? W.row_stride : 1);  // storage row (interleaved-aware)
   switch (W.dtype) {
     case DType::F32: {
-      const float* w = reinterpret_cast<const float*>(W.data) + r * cols;
+      const float* w = reinterpret_cast<const float*>(W.data) + rr * cols;
       std::memcpy(out, w, sizeof(float) * cols);
       break;
     }
     case DType::F16: {
-      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + rr * cols;
       for (int64_t k = 0; k < cols; ++k) out[k] = f16_to_f32(w[k]);
       break;
     }
     case DType::BF16: {
-      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + r * cols;
+      const uint16_t* w = reinterpret_cast<const uint16_t*>(W.data) + rr * cols;
       for (int64_t k = 0; k < cols; ++k) out[k] = bf16_to_f32(w[k]);
       break;
     }
     case DType::F8_E4M3: {
-      const uint8_t* w = W.data + r * cols;
+      const uint8_t* w = W.data + rr * cols;
       for (int64_t k = 0; k < cols; ++k) out[k] = f8_e4m3_to_f32(w[k]);
       break;
     }
     case DType::I8: {
-      const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + r * cols;
+      const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + rr * cols;
       const float scale = W.scales ? W.scales[r] : 1.0f;
       for (int64_t k = 0; k < cols; ++k) out[k] = static_cast<float>(w[k]) * scale;
       break;
     }
     case DType::I4:
     case DType::NF4: {
-      const uint8_t* w = W.data + r * ((cols + 1) / 2);
+      const uint8_t* w = W.data + rr * ((cols + 1) / 2);
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
       const float* scales = W.scales ? W.scales + r * n_groups : nullptr;

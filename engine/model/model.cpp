@@ -172,12 +172,17 @@ static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
   return h;
 }
 
+// Inkling's dense `mlp.w13_dn` fuses gate/up INTERLEAVED by output row
+// (row 2i = gate[i], row 2i+1 = up[i]) -- transformers de-interleaves it into
+// separate gate_proj/up_proj at load. We represent that with row_stride=2 so
+// linear() reads the even rows for gate and the odd rows for up (verified
+// against the real model: gate[i] == w13[2i], up[i] == w13[2i+1]).
 static void split_gate_up(const WeightRef& w13, WeightRef& gate, WeightRef& up) {
   const int64_t inter = w13.rows / 2;
   const int bits = dtype_bits(w13.dtype);
-  gate = w13; gate.rows = inter;
-  up = w13; up.rows = inter;
-  up.data = w13.data + (inter * w13.cols * bits) / 8;
+  gate = w13; gate.rows = inter; gate.row_stride = 2;
+  up = w13; up.rows = inter; up.row_stride = 2;
+  up.data = w13.data + (w13.cols * bits) / 8;  // start at row 1 (first up channel)
 }
 
 std::string Model::layer_name(int64_t layer, const char* suffix) const {

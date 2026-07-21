@@ -112,8 +112,8 @@ def main():
         w13 = st.get(L + "mlp.w13_dn.weight")
         inter = w13.shape[0] // 2
         gu = w13 @ mn
-        gate, up = gu[:inter], gu[inter:]
-        hid = (gate / (1.0 + np.exp(-gate))) * up
+        gate, up = gu[0::2], gu[1::2]  # interleaved: row 2i=gate[i], row 2i+1=up[i]
+        hid = (gate / (1.0 + np.exp(-np.clip(gate, -60, 60)))) * up
         mlp = st.get(L + "mlp.w2_md.weight") @ hid
         if tap == -1:
             print(f"[ref]   w13_dn={w13.shape} w2_md={st.get(L+'mlp.w2_md.weight').shape} inter={inter}")
