@@ -61,7 +61,9 @@ std::string ExpertManager::w2_name(int64_t layer) const {
 }
 
 // Build the three weight refs for expert e by slicing the fused tensors.
-// w13: [E, 2*inter, hidden]  -> gate = rows[0,inter), up = rows[inter,2inter)
+// w13: [E, 2*inter, hidden] fused gate/up INTERLEAVED by row (2i=gate[i],
+//   2i+1=up[i]) -- the same convention as the dense MLP; row_stride=2 selects
+//   the even/odd rows without materializing.
 // w2 : [E, hidden, inter]    -> down
 ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
   ExpertHandle h;
@@ -75,9 +77,9 @@ ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
     const int bits = dtype_bits(dt);
     const uint8_t* w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
     const uint8_t* w2b = w2->data + (hidden_ * inter_ * e * bits) / 8;
-    h.gate = {w13b, nullptr, nullptr, inter_, hidden_, 0, dt};
-    h.up = {w13b + (inter_ * hidden_ * bits) / 8, nullptr, nullptr, inter_, hidden_, 0, dt};
-    h.down = {w2b, nullptr, nullptr, hidden_, inter_, 0, w2->dtype};
+    h.gate = {w13b, nullptr, nullptr, inter_, hidden_, 0, dt, 2};
+    h.up = {w13b + (hidden_ * bits) / 8, nullptr, nullptr, inter_, hidden_, 0, dt, 2};
+    h.down = {w2b, nullptr, nullptr, hidden_, inter_, 0, w2->dtype, 1};
     return h;
   }
 
@@ -101,10 +103,11 @@ ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
   const float* w2ze = w2z ? reinterpret_cast<const float*>(w2z->data) + e * hidden_ * ng2 : nullptr;
   const int g = grouped ? gs : 0;
 
-  h.gate = {w13b, w13sc, w13ze, inter_, hidden_, g, qt};
-  h.up = {w13b + (inter_ * hidden_ * bits) / 8, w13sc + inter_ * ng13,
-          w13ze ? w13ze + inter_ * ng13 : nullptr, inter_, hidden_, g, qt};
-  h.down = {w2b, w2sc, w2ze, hidden_, inter_, g, qt};
+  // Interleaved: up starts one (data + scale) row in, both stride by 2.
+  h.gate = {w13b, w13sc, w13ze, inter_, hidden_, g, qt, 2};
+  h.up = {w13b + (hidden_ * bits) / 8, w13sc + ng13,
+          w13ze ? w13ze + ng13 : nullptr, inter_, hidden_, g, qt, 2};
+  h.down = {w2b, w2sc, w2ze, hidden_, inter_, g, qt, 1};
   return h;
 }
 

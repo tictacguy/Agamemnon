@@ -173,7 +173,7 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
     }
     case DType::I8: {
       const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + rr * cols;
-      const float scale = W.scales ? W.scales[r] : 1.0f;
+      const float scale = W.scales ? W.scales[rr] : 1.0f;
       for (int64_t k = 0; k < cols; ++k) acc += (static_cast<float>(w[k]) * scale) * x[k];
       break;
     }
@@ -186,8 +186,8 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
       const uint8_t* w = W.data + rr * ((cols + 1) / 2);
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
-      const float* scales = W.scales ? W.scales + r * n_groups : nullptr;
-      const float* zeros = W.zeros ? W.zeros + r * n_groups : nullptr;
+      const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* zeros = W.zeros ? W.zeros + rr * n_groups : nullptr;
       const bool nf4 = (W.dtype == DType::NF4);
 #if defined(__AVX2__)
       // Vectorized path for int4 (the expert hot path). NF4 (lookup table) and
@@ -272,7 +272,7 @@ void dequant_row(const WeightRef& W, int64_t r, float* out) {
     }
     case DType::I8: {
       const int8_t* w = reinterpret_cast<const int8_t*>(W.data) + rr * cols;
-      const float scale = W.scales ? W.scales[r] : 1.0f;
+      const float scale = W.scales ? W.scales[rr] : 1.0f;
       for (int64_t k = 0; k < cols; ++k) out[k] = static_cast<float>(w[k]) * scale;
       break;
     }
@@ -281,8 +281,8 @@ void dequant_row(const WeightRef& W, int64_t r, float* out) {
       const uint8_t* w = W.data + rr * ((cols + 1) / 2);
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
-      const float* scales = W.scales ? W.scales + r * n_groups : nullptr;
-      const float* zeros = W.zeros ? W.zeros + r * n_groups : nullptr;
+      const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* zeros = W.zeros ? W.zeros + rr * n_groups : nullptr;
       for (int64_t k = 0; k < cols; ++k) {
         uint8_t byte = w[k >> 1];
         uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0x0F);

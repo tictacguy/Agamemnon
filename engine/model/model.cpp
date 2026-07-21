@@ -130,9 +130,14 @@ static void qk_norm(float* vec, int64_t n_heads, int64_t head_dim,
 // Slice one expert (index e) out of a pair of fused tensors [E, 2*inter, hidden]
 // (gate+up) and [E, hidden, inter] (down), honoring int4/int8 quantization with
 // per-expert scales/zeros. Shared by routed and shared experts.
+// `interleaved` selects the fused gate/up layout: block ([gate...|up...], the
+// routed-expert chunk(2) convention) vs interleaved (row 2i=gate[i],
+// 2i+1=up[i], the separate gate_proj/up_proj convention used by the dense MLP
+// and the shared experts). Interleaved uses row_stride=2 with `up` starting one
+// (data + scale) row in.
 static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
                                 const std::string& w2n, int64_t e,
-                                int64_t inter, int64_t hidden) {
+                                int64_t inter, int64_t hidden, bool interleaved = false) {
   ExpertHandle h;
   const SafeTensors::View* w13 = st.find(w13n);
   const SafeTensors::View* w2 = st.find(w2n);
@@ -143,9 +148,11 @@ static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
     const int bits = dtype_bits(dt);
     const uint8_t* w13b = w13->data + (2 * inter * hidden * e * bits) / 8;
     const uint8_t* w2b = w2->data + (hidden * inter * e * bits) / 8;
-    h.gate = {w13b, nullptr, nullptr, inter, hidden, 0, dt};
-    h.up = {w13b + (inter * hidden * bits) / 8, nullptr, nullptr, inter, hidden, 0, dt};
-    h.down = {w2b, nullptr, nullptr, hidden, inter, 0, w2->dtype};
+    const int64_t up_row_off = interleaved ? (hidden * bits) / 8 : (inter * hidden * bits) / 8;
+    const int64_t rs = interleaved ? 2 : 1;
+    h.gate = {w13b, nullptr, nullptr, inter, hidden, 0, dt, rs};
+    h.up = {w13b + up_row_off, nullptr, nullptr, inter, hidden, 0, dt, rs};
+    h.down = {w2b, nullptr, nullptr, hidden, inter, 0, w2->dtype, 1};
     return h;
   }
   const int gs = st.expert_group_size();
@@ -165,10 +172,13 @@ static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
   const float* w13ze = w13z ? reinterpret_cast<const float*>(w13z->data) + e * 2 * inter * ng13 : nullptr;
   const float* w2ze = w2z ? reinterpret_cast<const float*>(w2z->data) + e * hidden * ng2 : nullptr;
   const int g = grouped ? gs : 0;
-  h.gate = {w13b, w13sc, w13ze, inter, hidden, g, qt};
-  h.up = {w13b + (inter * hidden * bits) / 8, w13sc + inter * ng13,
-          w13ze ? w13ze + inter * ng13 : nullptr, inter, hidden, g, qt};
-  h.down = {w2b, w2sc, w2ze, hidden, inter, g, qt};
+  const int64_t up_row_off = interleaved ? (hidden * bits) / 8 : (inter * hidden * bits) / 8;
+  const int64_t up_sc_off = interleaved ? ng13 : inter * ng13;  // one scale-row vs one block
+  const int64_t rs = interleaved ? 2 : 1;
+  h.gate = {w13b, w13sc, w13ze, inter, hidden, g, qt, rs};
+  h.up = {w13b + up_row_off, w13sc + up_sc_off,
+          w13ze ? w13ze + up_sc_off : nullptr, inter, hidden, g, qt, rs};
+  h.down = {w2b, w2sc, w2ze, hidden, inter, g, qt, 1};
   return h;
 }
 
@@ -421,7 +431,8 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   std::string sw2n = layer_name(layer, "mlp.shared_experts.shared_w2_weight");
   if (n_shared > 0 && st_.has(sw13n) && st_.has(sw2n)) {
     for (int64_t j = 0; j < n_shared; ++j) {
-      ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, cfg.moe_intermediate, cfg.hidden_size);
+      ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, cfg.moe_intermediate, cfg.hidden_size,
+                                    /*interleaved=*/true);  // shared experts use separate gate/up
       if (!sh.valid()) break;
       g_w.push_back(sh.gate); u_w.push_back(sh.up); d_w.push_back(sh.down);
       w_w.push_back(wts[k + j]);
