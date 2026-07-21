@@ -235,13 +235,14 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
       const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* cb = W.codebook ? W.codebook : kI2;  // per-tensor adaptive, else fixed NF2
       for (int64_t g = 0; g < n_groups; ++g) {
         const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
         const float scale = scales ? scales[g] : 1.0f;
         double gacc = 0.0;
         for (int64_t k = lo; k < hi; ++k) {
           uint8_t code = (w[k >> 2] >> (2 * (k & 3))) & 0x3;
-          gacc += kI2[code] * x[k];
+          gacc += cb[code] * x[k];
         }
         acc += gacc * scale;
       }
@@ -326,11 +327,12 @@ void dequant_row(const WeightRef& W, int64_t r, float* out) {
       const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
       const int64_t n_groups = (cols + gs - 1) / gs;
       const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* cb = W.codebook ? W.codebook : kI2;
       for (int64_t k = 0; k < cols; ++k) {
         uint8_t code = (w[k >> 2] >> (2 * (k & 3))) & 0x3;
         const int g = static_cast<int>(k / gs);
         const float scale = scales ? scales[g] : 1.0f;
-        out[k] = kI2[code] * scale;
+        out[k] = cb[code] * scale;
       }
       break;
     }

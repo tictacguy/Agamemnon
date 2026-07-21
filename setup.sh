@@ -122,6 +122,12 @@ else
   CUDA_FLAG="$([ -f build/CMakeCache.txt ] && grep -q 'AGA_CUDA:BOOL=ON' build/CMakeCache.txt && echo -DAGA_CUDA=ON || echo -DAGA_CUDA=OFF)"
 fi
 
+# Put `agamemnon` on PATH (idempotent) whenever the binaries are present, so
+# `agamemnon chat fullspeed` works from anywhere after setup.
+if [ -x "$ROOT/build/aga-run" ]; then
+  "$ROOT/agamemnon" install 2>&1 | while read -r l; do ui ok "$l"; done || true
+fi
+
 # Report whether the GPU / VRAM will actually be used at serve time. VRAM offload
 # needs BOTH a CUDA build AND a detected GPU; otherwise it is pure CPU.
 if [ "$CUDA_FLAG" = "-DAGA_CUDA=ON" ] && [ "$HAVE_CUDA" = "1" ]; then
@@ -185,7 +191,10 @@ fi
 # Show the explicit per-width commands so users can build any tier on demand
 # (e.g. an int2 checkpoint for the fullspeed profile, int8 for max quality).
 ui panel "Quantize to any width (one-time each)" \
-"# int8  (~2x smaller, best quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int8 --dtype int8\n# int4  (~4x smaller, balanced)\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype int4\n# int2  (~8x smaller, fits RAM/fastest, lower quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int2 --dtype int2\n# or let it choose from your RAM:\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype auto\n\n# 'agamemnon chat --profile fullspeed' auto-quantizes int2 if it is missing."
+"# int8  (~2x smaller, best quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int8 --dtype int8\n# int4  (~4x smaller, balanced)\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype int4\n# int2  (~8x smaller, fits RAM/fastest, lower quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int2 --dtype int2\n# or let it choose from your RAM:\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype auto\n\n# 'agamemnon chat fullspeed' auto-quantizes int2 if it is missing."
+
+ui panel "MIXED precision by popularity (best quality-at-speed for fullspeed)" \
+"# 1) calibrate: measure which experts your prompts actually use\n./build/aga-run --model $MODEL --prompt \"a few representative sentences...\" --max-tokens 64 --freq-out expert_freq.json\n# 2) build a hot(int4)/cold(int2) checkpoint (hot 15% of experts by usage)\n$PY tools/quantize.py --src $SRC --out models/inkling-mixed --mixed --freq expert_freq.json --hi-frac 0.15\n# 3) 'agamemnon chat fullspeed' automatically prefers models/inkling-mixed"
 
 # ---------------------------------------------------------------------------
 ui step "6/6" "Ready"

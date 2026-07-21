@@ -58,6 +58,10 @@ class ExpertManager {
   void set_pinned(int64_t layer, int64_t expert, bool pinned);
   void pin_hot_experts(size_t top_n);
 
+  // Write per-(layer,expert) selection counts (heat) as JSON for the mixed-
+  // precision quantizer to decide which experts deserve higher precision.
+  void dump_frequencies(const std::string& path) const;
+
   ExpertManagerStats stats() const;
   const ModelConfig& config() const { return cfg_; }
 
@@ -66,13 +70,30 @@ class ExpertManager {
   std::string w13_name(int64_t layer) const;
   std::string w2_name(int64_t layer) const;
   ExpertHandle slice(int64_t layer, int64_t expert) const;  // pure, no I/O
+  // Slice expert `idx` from a tier's tensors (name+suffix), with the tier's dtype
+  // and group size. suffix "" is the plain checkpoint; ".hot"/".cold" are the
+  // mixed-precision tiers.
+  ExpertHandle slice_tier(int64_t layer, const char* suffix, int64_t idx,
+                          DType qt, int gs) const;
+  // Resolve (layer,expert) -> (suffix, tier index, dtype, gs). Handles both the
+  // uniform checkpoint and the mixed hot/cold split.
+  void tier_of(int64_t layer, int64_t expert, const char*& suffix, int64_t& idx,
+               DType& qt, int& gs) const;
   void advise(int64_t layer, int64_t expert, bool willneed) const;
   void evict_if_needed_locked();
+  void load_hot_map();
 
   const SafeTensors* st_;
   ModelConfig cfg_;
   int64_t inter_, hidden_;
   size_t capacity_;
+
+  // Mixed-precision-by-popularity: hot experts kept at hi_dtype_, the cold tail
+  // at base_dtype_ (from hot_map.json). Empty => uniform checkpoint.
+  bool mixed_ = false;
+  DType hi_dtype_ = DType::Unknown, base_dtype_ = DType::Unknown;
+  int hi_gs_ = 0, base_gs_ = 0;
+  std::unordered_map<int64_t, int> hot_idx_, cold_idx_;  // key(l,e) -> index within its tier
 
   struct Slot { uint32_t heat = 0; uint32_t last = 0; bool resident = false; bool pinned = false; };
   mutable std::mutex mu_;

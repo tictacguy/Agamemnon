@@ -118,22 +118,18 @@ def cmd_done(fast_dir, port, quality_dir=""):
     port = int(port)
     quality_dir = quality_dir or fast_dir
     blocks = [
-        ("INTERACTIVE CHAT — talk to the model in your terminal (streams + timing/throughput)",
-         f"./agamemnon chat --profile balanced"),
-        ("BALANCED — int4 experts, 90% RAM cache, GPU if present (recommended default)",
-         f"nohup ./build/aga-serve --model {fast_dir} --profile balanced --port {port} > aga-balanced.log 2>&1 &"),
-        ("FULLSPEED — max throughput: 95% RAM cache + GPU offload + aggressive prefetch",
-         f"nohup ./build/aga-serve --model {fast_dir} --profile fullspeed --port {port+1} > aga-fullspeed.log 2>&1 &"),
-        ("FULLQUALITY — bf16 experts, no precision loss (slower, needs the bf16 checkpoint)",
-         f"nohup ./build/aga-serve --model {quality_dir} --profile fullquality --port {port+2} > aga-quality.log 2>&1 &"),
-        (f"query any of them (change the port: {port} balanced / {port+1} fullspeed / {port+2} fullquality)",
+        ("INTERACTIVE CHAT — talk to the model (streams + per-turn timing/throughput)",
+         "agamemnon chat balanced        # or: fullspeed (fastest) / fullquality (best)"),
+        ("START THE SERVER (OpenAI-compatible) with a profile",
+         f"agamemnon serve fullspeed --port {port}"),
+        ("query the server",
          f"curl -s http://localhost:{port}/v1/chat/completions "
          f"-H 'Content-Type: application/json' "
          f"-d '{{\"model\":\"inkling\",\"messages\":[{{\"role\":\"user\",\"content\":\"Ciao\"}}]}}'"),
-        ("watch throughput (tokens/sec)", "tail -f aga-balanced.log"),
-        ("stop all servers", "pkill -f aga-serve"),
-        ("or a one-shot generation from the terminal",
-         f"./build/aga-run --model {fast_dir} --prompt \"Once upon a time\" --max-tokens 128 --stats"),
+        ("run it in the background instead",
+         f"nohup agamemnon serve balanced --port {port} > aga.log 2>&1 &   # tail -f aga.log"),
+        ("one-shot generation from the terminal",
+         f"agamemnon chat balanced   # then type, or:  ./build/aga-run --model {fast_dir} --prompt '…'"),
     ]
     if _HAVE_RICH:
         console.print()

@@ -28,6 +28,7 @@ struct WeightRef {
   int group_size = 0;   // 0 => per-row scale
   DType dtype = DType::F32;
   int64_t row_stride = 1;  // storage rows to advance per logical row (2 => interleaved gate/up)
+  const float* codebook = nullptr;  // optional per-tensor code->level table (I2 adaptive); null => fixed
 
   bool valid() const { return data != nullptr && rows > 0 && cols > 0; }
 };

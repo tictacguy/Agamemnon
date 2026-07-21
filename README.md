@@ -57,7 +57,15 @@ keeps the highest precision whose whole expert set still fits (**int8 → int4 �
 int2**, ~2/4/8× smaller than bf16), so the set stays resident and you become
 compute-bound instead of disk-bound. Codes are dequantized on the fly inside the
 math kernels — a cold expert is never expanded to full precision just to be
-multiplied once. Attention, norms and embeddings stay bf16.
+multiplied once. Attention, norms and embeddings stay bf16. int2 uses a
+non-uniform, per-expert **adaptive** codebook; int4 uniform; int8 per-row.
+
+**Mixed precision by popularity.** Because routing is skewed, `--mixed` keeps the
+*hot* experts (by measured usage) at int4 and the *cold* tail at int2 — ~int4
+quality at ~int2 average size, so a model that only fits at int2 keeps int4
+quality where it matters. Calibrate usage (`aga-run --freq-out`), build the
+hot/cold checkpoint (`quantize.py --mixed --freq …`), and `agamemnon chat
+fullspeed` uses it automatically. This is the lever that best beats the RAM wall.
 
 The practical upshot: the hot experts and the KV cache stay close to the compute,
 the long tail stays on disk, and the machine only pays for the sparsity it uses.

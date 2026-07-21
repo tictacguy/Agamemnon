@@ -72,6 +72,13 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
 - [x] **Hot-expert pinning** (LFRU + explicit pin of the ~60% hottest after each
       prompt) and **cross-token prefetch** (async readahead of the previous
       token's per-layer experts) to keep the working set resident and overlap I/O.
+- [x] **Per-expert adaptive int2 codebook** (k-means, seeded from Lloyd-Max) —
+      big gains on non-Gaussian tensors, ~free (4 floats/expert).
+- [x] **Mixed precision by expert popularity** (`--mixed`): calibrate usage
+      (`aga-run --freq-out`), keep hot experts int4 + cold tail int2 (`hot_map.json`),
+      slice per-tier at runtime. ~int4 quality at ~int2 size — beats the RAM wall.
+- [x] **Interactive chat REPL** + native `agamemnon chat|serve|setup|install`
+      launcher with positional profiles (`agamemnon chat fullspeed`).
 - [x] **Interactive chat REPL** (`agamemnon chat` / `aga-run --chat`): keeps the
       KV cache across turns, streams the reply, prints per-turn timing/throughput.
 - [x] **Serving profiles** (`--profile fullspeed|balanced|fullquality`) tuning the

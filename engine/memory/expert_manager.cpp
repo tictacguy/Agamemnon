@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <vector>
 
+#include "aga/json.hpp"
 #include "aga/log.hpp"
 
 #if defined(__APPLE__)
@@ -52,6 +57,7 @@ ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size
            capacity_, total_experts,
            total_experts ? 100.0 * std::min(capacity_, total_experts) / total_experts : 100.0,
            per / 1e6, dtype_to_string(wdt));
+  load_hot_map();
 }
 
 std::string ExpertManager::w13_name(int64_t layer) const {
@@ -65,18 +71,59 @@ std::string ExpertManager::w2_name(int64_t layer) const {
   return b;
 }
 
-// Build the three weight refs for expert e by slicing the fused tensors.
-// w13: [E, 2*inter, hidden] fused gate/up INTERLEAVED by row (2i=gate[i],
-//   2i+1=up[i]) -- the same convention as the dense MLP; row_stride=2 selects
-//   the even/odd rows without materializing.
-// w2 : [E, hidden, inter]    -> down
-ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
+// Mixed-precision manifest: {hi_qtype, hi_group_size, base_qtype, base_group_size,
+// layers:{L:[hot expert ids]}}. Hot ids -> .hot tensor index; the rest -> .cold.
+void ExpertManager::load_hot_map() {
+  std::ifstream f(st_->dir() + "/hot_map.json");
+  if (!f) return;
+  std::ostringstream ss; ss << f.rdbuf();
+  Json j; std::string err;
+  if (!Json::try_parse(ss.str(), j, err) || !j.contains("layers")) return;
+  hi_dtype_ = dtype_from_string(j.get_string("hi_qtype", "int4"));
+  base_dtype_ = dtype_from_string(j.get_string("base_qtype", "int2"));
+  hi_gs_ = static_cast<int>(j.get_int("hi_group_size", 128));
+  base_gs_ = static_cast<int>(j.get_int("base_group_size", 128));
+  const int64_t E = cfg_.n_routed_experts;
+  for (const auto& [lk, arr] : j["layers"].members()) {
+    const int64_t L = std::atoll(lk.c_str());
+    std::vector<char> is_hot(E, 0);
+    int hi = 0;
+    for (const auto& e : arr.items()) {
+      int64_t id = e.as_int();
+      if (id >= 0 && id < E) { hot_idx_[key(L, id)] = hi++; is_hot[id] = 1; }
+    }
+    int cold = 0;  // cold experts keep ascending-id order in the .cold tensor
+    for (int64_t id = 0; id < E; ++id)
+      if (!is_hot[id]) cold_idx_[key(L, id)] = cold++;
+  }
+  mixed_ = true;
+  AGA_INFO("mixed precision: hot=%s cold=%s (%zu hot experts across %zu layers)",
+           dtype_to_string(hi_dtype_), dtype_to_string(base_dtype_),
+           hot_idx_.size(), j["layers"].members().size());
+}
+
+void ExpertManager::tier_of(int64_t layer, int64_t e, const char*& suffix, int64_t& idx,
+                            DType& qt, int& gs) const {
+  if (mixed_) {
+    auto it = hot_idx_.find(key(layer, e));
+    if (it != hot_idx_.end()) { suffix = ".hot"; idx = it->second; qt = hi_dtype_; gs = hi_gs_; return; }
+    auto ic = cold_idx_.find(key(layer, e));
+    suffix = ".cold"; idx = ic == cold_idx_.end() ? e : ic->second; qt = base_dtype_; gs = base_gs_;
+    return;
+  }
+  suffix = ""; idx = e; qt = st_->expert_quant_dtype(); gs = st_->expert_group_size();
+}
+
+// Slice expert `idx` from one tier's fused tensors. gate/up are interleaved by
+// row (2i=gate, 2i+1=up), so row_stride=2 picks the even/odd rows.
+ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_t e,
+                                       DType qt, int gs) const {
   ExpertHandle h;
-  const SafeTensors::View* w13 = st_->find(w13_name(layer));
-  const SafeTensors::View* w2 = st_->find(w2_name(layer));
+  const std::string n13 = w13_name(layer) + suffix, n2 = w2_name(layer) + suffix;
+  const SafeTensors::View* w13 = st_->find(n13);
+  const SafeTensors::View* w2 = st_->find(n2);
   if (!w13 || !w2) return h;
 
-  const DType qt = st_->expert_quant_dtype();
   if (qt == DType::Unknown) {  // bf16 (native) path
     const DType dt = w13->dtype;
     const int bits = dtype_bits(dt);
@@ -88,18 +135,16 @@ ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
     return h;
   }
 
-  // Quantized (int4/int8) path: slice packed data + per-expert scales/zeros.
-  const int gs = st_->expert_group_size();
   const int bits = dtype_bits(qt);
   const bool grouped = (qt == DType::I4 || qt == DType::NF4 || qt == DType::I2);
-  const SafeTensors::View* w13s = st_->find(w13_name(layer) + ".scale");
-  const SafeTensors::View* w2s = st_->find(w2_name(layer) + ".scale");
-  const SafeTensors::View* w13z = st_->find(w13_name(layer) + ".zero");
-  const SafeTensors::View* w2z = st_->find(w2_name(layer) + ".zero");
+  const SafeTensors::View* w13s = st_->find(n13 + ".scale");
+  const SafeTensors::View* w2s = st_->find(n2 + ".scale");
+  const SafeTensors::View* w13z = st_->find(n13 + ".zero");
+  const SafeTensors::View* w2z = st_->find(n2 + ".zero");
   if (!w13s || !w2s) return h;
 
-  const int64_t ng13 = grouped ? (hidden_ + gs - 1) / gs : 1;  // groups along hidden
-  const int64_t ng2 = grouped ? (inter_ + gs - 1) / gs : 1;    // groups along inter
+  const int64_t ng13 = grouped ? (hidden_ + gs - 1) / gs : 1;
+  const int64_t ng2 = grouped ? (inter_ + gs - 1) / gs : 1;
   const uint8_t* w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
   const uint8_t* w2b = w2->data + (hidden_ * inter_ * e * bits) / 8;
   const float* w13sc = reinterpret_cast<const float*>(w13s->data) + e * 2 * inter_ * ng13;
@@ -108,21 +153,35 @@ ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
   const float* w2ze = w2z ? reinterpret_cast<const float*>(w2z->data) + e * hidden_ * ng2 : nullptr;
   const int g = grouped ? gs : 0;
 
-  // Interleaved: up starts one (data + scale) row in, both stride by 2.
   h.gate = {w13b, w13sc, w13ze, inter_, hidden_, g, qt, 2};
   h.up = {w13b + (hidden_ * bits) / 8, w13sc + ng13,
           w13ze ? w13ze + ng13 : nullptr, inter_, hidden_, g, qt, 2};
   h.down = {w2b, w2sc, w2ze, hidden_, inter_, g, qt, 1};
+  if (qt == DType::I2) {  // optional per-expert adaptive codebook (4 levels)
+    if (const SafeTensors::View* cb = st_->find(n13 + ".codebook")) {
+      const float* c = reinterpret_cast<const float*>(cb->data) + e * 4;
+      h.gate.codebook = c; h.up.codebook = c;
+    }
+    if (const SafeTensors::View* cb = st_->find(n2 + ".codebook"))
+      h.down.codebook = reinterpret_cast<const float*>(cb->data) + e * 4;
+  }
   return h;
 }
 
+ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
+  const char* suffix; int64_t idx; DType qt; int gs;
+  tier_of(layer, e, suffix, idx, qt, gs);
+  return slice_tier(layer, suffix, idx, qt, gs);
+}
+
 void ExpertManager::advise(int64_t layer, int64_t e, bool willneed) const {
-  DType qt = st_->expert_quant_dtype();
+  const char* suffix; int64_t idx; DType qt; int gs;
+  tier_of(layer, e, suffix, idx, qt, gs);
   const int bits = dtype_bits(qt == DType::Unknown ? cfg_.weight_dtype : qt);
   const int64_t w13_elems = 2 * inter_ * hidden_;
   const int64_t w2_elems = hidden_ * inter_;
-  st_->advise_range(w13_name(layer), (w13_elems * e * bits) / 8, (w13_elems * bits) / 8, willneed);
-  st_->advise_range(w2_name(layer), (w2_elems * e * bits) / 8, (w2_elems * bits) / 8, willneed);
+  st_->advise_range(w13_name(layer) + suffix, (w13_elems * idx * bits) / 8, (w13_elems * bits) / 8, willneed);
+  st_->advise_range(w2_name(layer) + suffix, (w2_elems * idx * bits) / 8, (w2_elems * bits) / 8, willneed);
 }
 
 void ExpertManager::evict_if_needed_locked() {
@@ -197,6 +256,29 @@ void ExpertManager::pin_hot_experts(size_t top_n) {
   for (size_t i = 0; i < n; ++i)
     set_pinned(ranked[i].second / cfg_.n_routed_experts,
                ranked[i].second % cfg_.n_routed_experts, true);
+}
+
+void ExpertManager::dump_frequencies(const std::string& path) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::map<int64_t, std::map<int64_t, uint32_t>> by_layer;
+  for (auto& [k, s] : slots_)
+    by_layer[k / cfg_.n_routed_experts][k % cfg_.n_routed_experts] = s.heat;
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) return;
+  std::fprintf(f, "{\n");
+  bool first_l = true;
+  for (auto& [L, m] : by_layer) {
+    std::fprintf(f, "%s  \"%lld\": {", first_l ? "" : ",\n", (long long)L);
+    first_l = false;
+    bool first_e = true;
+    for (auto& [e, h] : m) {
+      std::fprintf(f, "%s\"%lld\":%u", first_e ? "" : ",", (long long)e, h);
+      first_e = false;
+    }
+    std::fprintf(f, "}");
+  }
+  std::fprintf(f, "\n}\n");
+  std::fclose(f);
 }
 
 ExpertManagerStats ExpertManager::stats() const {

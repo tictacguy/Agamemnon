@@ -52,6 +52,9 @@ class SafeTensors {
   DType expert_quant_dtype() const { return eq_dtype_; }
   int expert_group_size() const { return eq_group_; }
 
+  // Directory this was opened from (for sibling manifests like hot_map.json).
+  const std::string& dir() const { return dir_; }
+
   // Build a WeightRef for a 2-D tensor [rows, cols].
   WeightRef weight(const std::string& name) const;
 
@@ -75,6 +78,7 @@ class SafeTensors {
   std::vector<std::unique_ptr<MmapFile>> shards_;
   std::map<std::string, View> tensors_;
   std::string error_;
+  std::string dir_;
   DType eq_dtype_ = DType::Unknown;
   int eq_group_ = 0;
 };

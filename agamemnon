@@ -50,14 +50,19 @@ quantize_to() {  # $1=out  $2=dtype  $3=bf16src
 #   fullspeed -> int2   balanced -> int4   fullquality -> bf16
 resolve_model() {  # $1 = profile
   local profile="$1"
+  local mixed="${AGA_MIXED:-$ROOT/models/inkling-mixed}"
   local int2="${AGA_INT2:-$ROOT/models/inkling-int2}"
   local int4="${AGA_INT4:-$ROOT/models/inkling-int4}"
   local want dt order
   case "$profile" in
-    fullspeed)   want="$int2"; dt="int2"; order="$int2 $int4" ;;
+    # fullspeed prefers a mixed (hot int4 / cold int2) checkpoint for best
+    # quality-at-speed; falls back to int2, then builds int2 on demand.
+    fullspeed)   want="$int2"; dt="int2"; order="$mixed $int2 $int4" ;;
     fullquality) want="";      dt="";     order="" ;;   # bf16 handled below
-    *)           want="$int4"; dt="int4"; order="$int4 $int2" ;;
+    *)           want="$int4"; dt="int4"; order="$int4 $mixed $int2" ;;
   esac
+  # A ready-made mixed checkpoint wins for fullspeed (no auto-build needed).
+  if [ "$profile" = "fullspeed" ] && [ -f "$mixed/config.json" ]; then echo "$mixed"; return; fi
   local bf16; bf16="$(find_bf16)"
   if [ "$profile" = "fullquality" ]; then
     [ -n "$bf16" ] && [ -f "$bf16/config.json" ] && { echo "$bf16"; return; }
@@ -83,18 +88,33 @@ resolve_model() {  # $1 = profile
   die "no model found. Run ./setup.sh, or pass --model DIR."
 }
 
-# Pull --profile / --model out of the args (leave the rest for the binary).
+# Pull the profile (positional `fullspeed|balanced|fullquality` OR --profile) and
+# --model out of the args; leave the rest for the binary.
 parse_common() {
   PROFILE="balanced"; MODEL=""
   REST=()
   while [ $# -gt 0 ]; do
     case "$1" in
+      fullspeed|balanced|fullquality) PROFILE="$1"; shift ;;
       --profile) PROFILE="$2"; shift 2 ;;
       --model)   MODEL="$2";   shift 2 ;;
       *)         REST+=("$1"); shift ;;
     esac
   done
   [ -n "$MODEL" ] || MODEL="$(resolve_model "$PROFILE")"
+}
+
+# Symlink `agamemnon` onto PATH so `agamemnon chat fullspeed` works from anywhere.
+do_install() {
+  local dir
+  if [ -w /usr/local/bin ] 2>/dev/null; then dir=/usr/local/bin
+  else dir="$HOME/.local/bin"; mkdir -p "$dir"; fi
+  ln -sf "$ROOT/agamemnon" "$dir/agamemnon"
+  echo "installed: $dir/agamemnon -> $ROOT/agamemnon" >&2
+  case ":$PATH:" in
+    *":$dir:"*) : ;;
+    *) echo "note: add $dir to your PATH:  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.bashrc" >&2 ;;
+  esac
 }
 
 cmd="${1:-}"; shift || true
@@ -112,20 +132,24 @@ case "$cmd" in
   setup)
     exec "$ROOT/setup.sh" "$@"
     ;;
+  install)
+    do_install
+    ;;
   ""|-h|--help)
     cat >&2 <<EOF
 agamemnon — run Inkling locally
 
-  agamemnon chat  [--profile fullspeed|balanced|fullquality] [--model DIR]
-                  interactive chat REPL: streams the reply, shows prefill/decode
-                  timing and tokens/sec after every answer.
-  agamemnon serve [--profile ...] [--model DIR] [--port N]
-                  start the OpenAI-compatible HTTP server.
-  agamemnon setup one-command wizard (build, get model, quantize, print commands).
+  agamemnon chat  [PROFILE] [--model DIR]     interactive chat REPL: streams the
+                  reply, shows prefill/decode timing and tokens/sec each turn.
+  agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
+  agamemnon setup     one-command wizard (build, get model, quantize).
+  agamemnon install   symlink 'agamemnon' onto your PATH.
 
-Profiles: fullspeed (int2, fits RAM, fastest), balanced (int4, default),
-          fullquality (bf16, max precision). The checkpoint is auto-resolved
-          from the profile; a missing quantized tier is built on demand.
+PROFILE is a positional word: fullspeed (int2, fits RAM, fastest) |
+        balanced (int4, default) | fullquality (bf16, max precision).
+        e.g.  agamemnon chat fullspeed
+The checkpoint is auto-resolved from the profile; a missing quantized tier is
+built on demand from the bf16 source.
 EOF
     [ -z "$cmd" ] && exit 1 || exit 0
     ;;

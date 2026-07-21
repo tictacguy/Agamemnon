@@ -28,6 +28,7 @@ const SafeTensors::View* SafeTensors::find(const std::string& name) const {
 }
 
 bool SafeTensors::open_dir(const std::string& dir) {
+  dir_ = dir;
   std::vector<std::string> files;
   DIR* d = opendir(dir.c_str());
   if (!d) { error_ = "cannot open dir " + dir; return false; }

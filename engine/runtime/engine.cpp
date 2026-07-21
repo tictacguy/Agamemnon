@@ -31,6 +31,9 @@ class CpuEngine : public InferenceEngine {
   ExpertManagerStats expert_stats() const override { return model_->experts().stats(); }
   const char* device() const override { return "cpu"; }
   void pin_hot_experts(size_t n) override { model_->experts().pin_hot_experts(n); }
+  void dump_expert_frequencies(const std::string& path) override {
+    model_->experts().dump_frequencies(path);
+  }
 
  private:
   std::unique_ptr<Model> model_;

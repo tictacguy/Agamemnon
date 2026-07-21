@@ -36,6 +36,9 @@ class InferenceEngine {
   // set the conversation keeps reusing. No-op on backends without paging.
   virtual void pin_hot_experts(size_t /*n*/) {}
 
+  // Dump per-expert selection counts (for the mixed-precision calibrator).
+  virtual void dump_expert_frequencies(const std::string& /*path*/) {}
+
   // Loads a model and picks a backend. `device` is "cpu", "cuda", or "auto"
   // (CUDA if built with -DAGA_CUDA and a GPU is present, else CPU).
   static std::unique_ptr<InferenceEngine> load(const std::string& model_dir,

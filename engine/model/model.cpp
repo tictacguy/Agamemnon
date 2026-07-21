@@ -180,6 +180,14 @@ static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
   h.up = {w13b + up_row_off, w13sc + up_sc_off,
           w13ze ? w13ze + up_sc_off : nullptr, inter, hidden, g, qt, rs};
   h.down = {w2b, w2sc, w2ze, hidden, inter, g, qt, 1};
+  if (qt == DType::I2) {  // optional per-expert adaptive codebook (4 levels)
+    if (const SafeTensors::View* cb = st.find(w13n + ".codebook")) {
+      const float* c = reinterpret_cast<const float*>(cb->data) + e * 4;
+      h.gate.codebook = c; h.up.codebook = c;
+    }
+    if (const SafeTensors::View* cb = st.find(w2n + ".codebook"))
+      h.down.codebook = reinterpret_cast<const float*>(cb->data) + e * 4;
+  }
   return h;
 }
 

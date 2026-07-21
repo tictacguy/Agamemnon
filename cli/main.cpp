@@ -159,7 +159,7 @@ static const char* arg(int argc, char** argv, int& i) {
 }
 
 int main(int argc, char** argv) {
-  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7";
+  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
   bool show_stats = false, self_check = false, chat = false, max_tokens_set = false;
@@ -180,6 +180,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-bos") opts.add_bos = false;
     else if (a == "--device") device = arg(argc, argv, i);
     else if (a == "--self-check") self_check = true;
+    else if (a == "--freq-out") freq_out = arg(argc, argv, i);  // calibration: dump expert usage
     else if (a == "--stats") show_stats = true;
     else if (a == "-h" || a == "--help") { usage(); return 0; }
     else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); usage(); return 2; }
@@ -218,6 +219,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[aga] %d tokens in %.2fs (%.2f tok/s), finish=%s\n",
                  result.completion_tokens, secs,
                  result.completion_tokens / (secs > 0 ? secs : 1), result.finish_reason.c_str());
+
+    if (!freq_out.empty()) {
+      engine->dump_expert_frequencies(freq_out);
+      std::fprintf(stderr, "[aga] expert frequencies -> %s\n", freq_out.c_str());
+    }
 
     if (show_stats) {
       auto s = engine->expert_stats();

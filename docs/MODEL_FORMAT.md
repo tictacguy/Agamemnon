@@ -48,15 +48,40 @@ quantized (attention/norms/embeddings stay bf16), plus a `quant.json`
 automatically:
 - **int8** — per-row symmetric.
 - **int4** — packed 2 codes/byte, uniform, per-group scale + zero-point.
-- **int2** — packed 4 codes/byte, **NF2**: a fixed non-uniform codebook (the
-  MSE-optimal Lloyd-Max 4 levels for a Gaussian) with a per-group *std* scale and
-  no zero-point. Weights are ~Gaussian, so this beats a uniform 2-bit grid
-  (~34% vs ~49% mean recon error) and stores less. The codebook `kI2[]`
-  (`ops_cpu.cpp`) and the quantizer's decision boundaries must stay in sync.
+- **int2** — packed 4 codes/byte, non-uniform codebook + per-group *std* scale,
+  no zero-point. A **per-expert adaptive** 4-level codebook (`.codebook` tensor,
+  k-means seeded from the Lloyd-Max Gaussian levels) is stored when present and
+  the kernel uses it; otherwise it falls back to the fixed `kI2[]` table. Adaptive
+  costs ~nothing (4 floats/expert) and matters for non-Gaussian tensors —
+  measured: Gaussian 34%→34% (no change), skewed 42%→32%, bimodal 38%→9%. Uniform
+  min-max 2-bit is ~49%, so even the fixed codebook is a big win.
+  (Note: per-element *outlier escapes* were measured to add ~25% size for only
+  ~2% lower error at 2-bit — the grid is the limit, not outliers — so they are
+  not used here; they pay off at int8/bf16, not int2.)
 
 `--dtype auto` selects the highest precision whose whole expert set fits ~80% of
 RAM (int8 → int4 → int2), so the model stays resident and decode becomes
 compute-bound instead of disk-bound.
+
+### Mixed precision by expert popularity (`--mixed`)
+
+MoE routing is skewed — a minority of experts handle most tokens. Mixed precision
+exploits that to get **~int4 quality at ~int2 average size**: the hot experts stay
+int4, the cold tail drops to int2. Flow:
+
+1. **Calibrate**: `aga-run --freq-out expert_freq.json` runs a prompt and writes
+   per-(layer,expert) selection counts.
+2. **Quantize**: `quantize.py --mixed --freq expert_freq.json --hi-frac 0.15`
+   splits each layer's experts into a `.hot` tier (int4, the top 15% by usage) and
+   a `.cold` tier (int2, NF2 adaptive), and writes `hot_map.json`
+   (`{hi_qtype, hi_group_size, base_qtype, base_group_size, layers:{L:[hot ids]}}`).
+   Shared experts (always active) stay int4.
+3. **Serve**: the reader loads `hot_map.json`; `ExpertManager` slices each expert
+   from its tier (hot→int4, cold→int2) and the kernels dispatch on the per-expert
+   dtype automatically. `agamemnon chat fullspeed` prefers a mixed checkpoint.
+
+Storage is the true sum (no double-storing): `int4·hot + int2·cold`. Raise
+`--hi-frac` for more quality (bigger), lower it to fit tighter RAM.
 
 ## Tensor names (Inkling)
 
