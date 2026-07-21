@@ -213,9 +213,14 @@ bool moe_experts_gpu(const WeightRef* gate, const WeightRef* up, const WeightRef
   auto& g = GpuMoe::instance();
   if (!g.enabled()) return false;
   // Only int4 experts are offloaded (the quantized-serving case). Others -> CPU.
-  for (int e = 0; e < n; ++e)
+  // Interleaved (row_stride!=1) gate/up are not yet handled by the kernel/upload,
+  // so those fall back to the (correct) CPU path.
+  for (int e = 0; e < n; ++e) {
     if (gate[e].dtype != DType::I4 || up[e].dtype != DType::I4 || down[e].dtype != DType::I4)
       return false;
+    if (gate[e].row_stride != 1 || up[e].row_stride != 1 || down[e].row_stride != 1)
+      return false;
+  }
   return g.run(gate, up, down, w, n, x, out, inter, hidden);
 }
 

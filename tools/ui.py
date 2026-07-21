@@ -46,7 +46,9 @@ def _render_image(width=64):
         return None
     if not os.path.exists(IMAGE):
         return None
-    img = Image.open(IMAGE).convert("RGB")
+    # Keep the alpha channel: rich-pixels renders fully-transparent pixels as
+    # blanks (showing the terminal background) instead of filling them black.
+    img = Image.open(IMAGE).convert("RGBA")
     w, h = img.size
     # Half-block rendering packs 2 vertical pixels per character row, so a
     # width×(width*h/w) image displays with the correct aspect ratio.

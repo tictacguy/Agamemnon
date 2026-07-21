@@ -261,9 +261,11 @@ int main(int argc, char** argv) {
   // seam (AGA_GPU=1) on top of the CPU engine — so profiles pin the CPU engine
   // (an explicit --device cuda still overrides).
   if (device.empty()) device = "cpu";
+  // GPU MoE offload (AGA_GPU) is NOT auto-enabled: the CUDA kernel does not yet
+  // handle interleaved gate/up and is unvalidated (it corrupts output). Enable it
+  // explicitly only after the GPU path is validated.
   if (profile == "fullspeed") {
     setenv_default("AGA_RAM_FRACT", "0.95");
-    setenv_default("AGA_GPU", "1");
   } else if (profile == "fullquality") {
     setenv_default("AGA_RAM_FRACT", "0.90");
   } else {  // balanced (default)

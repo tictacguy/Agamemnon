@@ -28,8 +28,11 @@ static void apply_profile(const std::string& profile, std::string& device) {
   // on the offload + tune the cache.
   if (device == "auto") device = "cpu";
   auto set_default = [](const char* k, const char* v) { if (!std::getenv(k)) setenv(k, v, 1); };
+  // NB: GPU MoE offload (AGA_GPU) is NOT auto-enabled — the CUDA kernel does not
+  // yet handle interleaved gate/up and is unvalidated, so it would corrupt output.
+  // Set AGA_GPU=1 yourself only when the GPU path has been validated.
   if (profile == "fullspeed") {
-    set_default("AGA_RAM_FRACT", "0.95"); set_default("AGA_GPU", "1");
+    set_default("AGA_RAM_FRACT", "0.95");
   } else {  // balanced / fullquality
     set_default("AGA_RAM_FRACT", "0.90");
   }
@@ -100,7 +103,7 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
     double prefill_s = std::chrono::duration<double>(clock::now() - tp0).count();
 
     // Stream the reply.
-    std::fprintf(stderr, "bot> "); std::fflush(stderr);
+    std::fprintf(stderr, "Inkling> "); std::fflush(stderr);
     int gen = 0; std::string reply;
     auto td0 = clock::now();
     for (int step = 0; step < opts.max_tokens; ++step) {
