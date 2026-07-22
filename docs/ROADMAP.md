@@ -108,6 +108,14 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
       each expert's weight rows are read once and reused across all the chunk's
       tokens that routed to it. int4-only (falls back to per-token otherwise);
       verified bit-identical to sequential prefill. Speeds prefill (not decode).
+      Chunk size is **hardware-driven** (memory-bounded, clamped 32–512;
+      `AGA_PREFILL_CHUNK` overrides).
+- [x] **GPU MoE offload handles the interleaved layout** (`engine/cuda/moe_gpu.cu`):
+      `upload_mat` de-interleaves gate/up (and scales/zeros) into dense VRAM via a
+      strided `cudaMemcpy2D`, so the VRAM-cached int4 expert store now works on
+      Inkling's fused weights. Opt-in `AGA_GPU=1` (needs `-DAGA_CUDA=ON`); validate
+      against the CPU path before relying on it. Hot experts stay VRAM-cached (LRU),
+      so their FFN runs on the GPU and only cold misses re-upload over PCIe.
 - [x] **Interactive chat REPL** (`agamemnon chat` / `aga-run --chat`): keeps the
       KV cache across turns, streams the reply, prints per-turn timing/throughput.
 - [x] **Serving profiles** (`--profile fullspeed|balanced|fullquality`) tuning the

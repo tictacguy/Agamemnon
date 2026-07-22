@@ -137,22 +137,39 @@ class GpuMoe {
     return (size_t)m.rows * ng;
   }
 
+  // Upload one matrix to VRAM, de-interleaving the gate/up row layout on the fly.
+  // Inkling fuses gate/up interleaved (row_stride=2: gate=even rows, up=odd rows),
+  // so a plain memcpy would grab the wrong bytes. A strided cudaMemcpy2D copies
+  // every row_stride-th row into a contiguous device buffer; the kernel then reads
+  // it densely (row_stride==1 in VRAM). Scales/zeros are de-interleaved the same way.
   bool upload_mat(const WeightRef& src, DevMat& d) {
     d.rows = (int)src.rows; d.cols = (int)src.cols;
     d.gs = src.group_size > 0 ? src.group_size : (int)src.cols;
     d.ng = (int)((src.cols + d.gs - 1) / d.gs);
-    const size_t data_bytes = dtype_storage_bytes(src.dtype, (size_t)src.rows * src.cols);
+    const int64_t rs = src.row_stride > 0 ? src.row_stride : 1;
+    const size_t row_bytes = dtype_storage_bytes(src.dtype, (size_t)src.cols);
+    const size_t data_bytes = row_bytes * (size_t)src.rows;
     const size_t nsc = scale_count(src);
     d.bytes = data_bytes + nsc * sizeof(float) * (src.zeros ? 2 : 1);
     if (!cuda_ok(cudaMalloc(&d.data, data_bytes))) return false;
-    cudaMemcpy(d.data, src.data, data_bytes, cudaMemcpyHostToDevice);
+    if (rs == 1) {
+      cudaMemcpy(d.data, src.data, data_bytes, cudaMemcpyHostToDevice);
+    } else {  // strided: pick every rs-th source row into the dense device buffer
+      cudaMemcpy2D(d.data, row_bytes, src.data, row_bytes * (size_t)rs,
+                   row_bytes, (size_t)src.rows, cudaMemcpyHostToDevice);
+    }
+    const size_t sc_row = (size_t)d.ng * sizeof(float);  // bytes per row of scales
     if (src.scales) {
       cudaMalloc(&d.scales, nsc * sizeof(float));
-      cudaMemcpy(d.scales, src.scales, nsc * sizeof(float), cudaMemcpyHostToDevice);
+      if (rs == 1) cudaMemcpy(d.scales, src.scales, nsc * sizeof(float), cudaMemcpyHostToDevice);
+      else cudaMemcpy2D(d.scales, sc_row, src.scales, sc_row * (size_t)rs, sc_row,
+                        (size_t)src.rows, cudaMemcpyHostToDevice);
     }
     if (src.zeros) {
       cudaMalloc(&d.zeros, nsc * sizeof(float));
-      cudaMemcpy(d.zeros, src.zeros, nsc * sizeof(float), cudaMemcpyHostToDevice);
+      if (rs == 1) cudaMemcpy(d.zeros, src.zeros, nsc * sizeof(float), cudaMemcpyHostToDevice);
+      else cudaMemcpy2D(d.zeros, sc_row, src.zeros, sc_row * (size_t)rs, sc_row,
+                        (size_t)src.rows, cudaMemcpyHostToDevice);
     }
     return true;
   }
@@ -213,14 +230,10 @@ bool moe_experts_gpu(const WeightRef* gate, const WeightRef* up, const WeightRef
   auto& g = GpuMoe::instance();
   if (!g.enabled()) return false;
   // Only int4 experts are offloaded (the quantized-serving case). Others -> CPU.
-  // Interleaved (row_stride!=1) gate/up are not yet handled by the kernel/upload,
-  // so those fall back to the (correct) CPU path.
-  for (int e = 0; e < n; ++e) {
+  // Interleaved gate/up (row_stride==2) are de-interleaved during upload_mat.
+  for (int e = 0; e < n; ++e)
     if (gate[e].dtype != DType::I4 || up[e].dtype != DType::I4 || down[e].dtype != DType::I4)
       return false;
-    if (gate[e].row_stride != 1 || up[e].row_stride != 1 || down[e].row_stride != 1)
-      return false;
-  }
   return g.run(gate, up, down, w, n, x, out, inter, hidden);
 }
 

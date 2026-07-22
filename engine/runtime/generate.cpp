@@ -34,8 +34,20 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
   // expert-major (each expert's weights read once for all the chunk's tokens
   // that route to it). Chunk size bounds the batch scratch. The engine falls
   // back to per-token internally when the batched path doesn't apply.
-  size_t chunk = 64;
-  if (const char* c = std::getenv("AGA_PREFILL_CHUNK")) { long v = std::atol(c); if (v > 0) chunk = (size_t)v; }
+  // Hardware-driven chunk: bound the batch scratch (~per-token bytes = SwiGLU
+  // buffers over the intermediate dim + int8 activations) to a modest budget, and
+  // clamp to [32, 512]. Bigger chunks amortize expert weight reads better; the cap
+  // keeps scratch small vs RAM. AGA_PREFILL_CHUNK overrides.
+  size_t chunk;
+  {
+    const int64_t per_tok = cfg.moe_intermediate * 6 + cfg.hidden_size * 2 + 4096;  // bytes/token
+    const size_t budget = 512ull << 20;  // 512 MB of batch scratch
+    size_t cap = per_tok > 0 ? static_cast<size_t>(budget / per_tok) : 128;
+    cap = std::min<size_t>(512, std::max<size_t>(32, cap));
+    chunk = cap;
+    if (const char* c = std::getenv("AGA_PREFILL_CHUNK")) { long v = std::atol(c); if (v > 0) chunk = (size_t)v; }
+    AGA_INFO("prefill chunk = %zu tokens (batched expert-major)", chunk);
+  }
   for (size_t i = 0; i < N; i += chunk) {
     const size_t m = std::min(chunk, N - i);
     auto tt = clock::now();
