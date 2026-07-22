@@ -72,6 +72,7 @@ SequenceState::SequenceState(const ModelConfig& cfg, int64_t max_context)
   const int64_t kt = cfg.n_active_experts + cfg.n_shared_experts;
   expert_h_.assign(kt * std::max<int64_t>(1, cfg.moe_intermediate), 0.0f);
   expert_out_.assign(kt * hidden, 0.0f);
+  shared_out_.assign(hidden, 0.0f);
 
   if (cfg.use_sconv && cfg.sconv_kernel > 1) {
     const int64_t K1 = cfg.sconv_kernel - 1;
@@ -158,7 +159,7 @@ static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
   }
   const int gs = st.expert_group_size();
   const int bits = dtype_bits(qt);
-  const bool grouped = (qt == DType::I4 || qt == DType::NF4 || qt == DType::I2);
+  const bool grouped = (qt == DType::I4 || qt == DType::NF4 || qt == DType::I2 || qt == DType::VQ2);
   const SafeTensors::View* w13s = st.find(w13n + ".scale");
   const SafeTensors::View* w2s = st.find(w2n + ".scale");
   const SafeTensors::View* w13z = st.find(w13n + ".zero");
@@ -180,13 +181,14 @@ static ExpertHandle slice_fused(const SafeTensors& st, const std::string& w13n,
   h.up = {w13b + up_row_off, w13sc + up_sc_off,
           w13ze ? w13ze + up_sc_off : nullptr, inter, hidden, g, qt, rs};
   h.down = {w2b, w2sc, w2ze, hidden, inter, g, qt, 1};
-  if (qt == DType::I2) {  // optional per-expert adaptive codebook (4 levels)
+  if (qt == DType::I2 || qt == DType::VQ2) {  // per-expert codebook (4 or 256*4 floats)
+    const int64_t ncb = qt == DType::VQ2 ? 256 * 4 : 4;
     if (const SafeTensors::View* cb = st.find(w13n + ".codebook")) {
-      const float* c = reinterpret_cast<const float*>(cb->data) + e * 4;
+      const float* c = reinterpret_cast<const float*>(cb->data) + e * ncb;
       h.gate.codebook = c; h.up.codebook = c;
     }
     if (const SafeTensors::View* cb = st.find(w2n + ".codebook"))
-      h.down.codebook = reinterpret_cast<const float*>(cb->data) + e * 4;
+      h.down.codebook = reinterpret_cast<const float*>(cb->data) + e * ncb;
   }
   return h;
 }
@@ -382,11 +384,38 @@ void Model::attention(SequenceState& seq, int64_t layer, const float* h_norm, fl
   linear(attn_w(layer, "o"), seq.att_.data(), out);
 }
 
+void Model::enable_imatrix() {
+  collect_imatrix_ = true;
+  imatrix_.assign(cfg_.n_layers, std::vector<double>(cfg_.hidden_size, 0.0));
+}
+
+void Model::dump_imatrix(const std::string& path) const {
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) return;
+  std::fprintf(f, "{\"hidden\":%lld,\"layers\":{", (long long)cfg_.hidden_size);
+  bool first = true;
+  for (int64_t l = 0; l < (int64_t)imatrix_.size(); ++l) {
+    // only MoE layers carry routed experts worth an imatrix
+    if (!cfg_.layer_is_moe(l)) continue;
+    std::fprintf(f, "%s\"%lld\":[", first ? "" : ",", (long long)l);
+    first = false;
+    for (int64_t c = 0; c < cfg_.hidden_size; ++c)
+      std::fprintf(f, "%s%.6g", c ? "," : "", imatrix_[l][c]);
+    std::fprintf(f, "]");
+  }
+  std::fprintf(f, "}}\n");
+  std::fclose(f);
+}
+
 // ---------------------------------------------------------------------------
 // MoE (sigmoid/softmax gate + selection bias + shared experts, fused-expert stream)
 // ---------------------------------------------------------------------------
 void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, float* out) {
   const ModelConfig& cfg = cfg_;
+  if (collect_imatrix_) {  // activation-energy per input column (gate/up input)
+    auto& row = imatrix_[layer];
+    for (int64_t c = 0; c < cfg.hidden_size; ++c) row[c] += (double)h_norm[c] * h_norm[c];
+  }
   const int64_t n_exp = cfg.n_routed_experts, k = cfg.n_active_experts;
 
   const int64_t n_shared = cfg.n_shared_experts;
@@ -411,6 +440,10 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
                     [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
   idx.resize(k);
 
+  // The moment the router picks, kick the async load of this token's routed
+  // experts so their I/O overlaps the shared-expert compute below.
+  if (prefetch_enabled_) for (int64_t e : idx) experts_->prefetch(layer, e);
+
   // Combining weights (Inkling): softmax over logsigmoid of the RAW logits of the
   // selected routed experts + the shared experts, times route_scale * global_scale.
   auto logsig = [](float x) { return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x)); };
@@ -425,30 +458,41 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   std::vector<float> wts(kt);
   for (int64_t i = 0; i < kt; ++i) wts[i] = (float)(std::exp(lp[i] - mx) / Z) * sc;
 
-  // Gather the active experts (routed top-k + always-on shared) and run them all
-  // in two big parallel regions (see moe_experts) instead of per-expert regions.
+  const int64_t inter = cfg.moe_intermediate, hidden = cfg.hidden_size;
+
+  // Shared experts first — always resident, so computing them here overlaps the
+  // background load of the routed experts kicked off above.
+  std::string sw13n = layer_name(layer, "mlp.shared_experts.shared_w13_weight");
+  std::string sw2n = layer_name(layer, "mlp.shared_experts.shared_w2_weight");
+  bool have_shared = false;
+  if (n_shared > 0 && st_.has(sw13n) && st_.has(sw2n)) {
+    std::vector<WeightRef> sg, su, sd; std::vector<float> sw;
+    for (int64_t j = 0; j < n_shared; ++j) {
+      ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, inter, hidden, /*interleaved=*/true);
+      if (!sh.valid()) break;
+      sg.push_back(sh.gate); su.push_back(sh.up); sd.push_back(sh.down); sw.push_back(wts[k + j]);
+    }
+    if (!sg.empty()) {
+      have_shared = true;
+      moe_experts(sg.data(), su.data(), sd.data(), sw.data(), (int)sg.size(), h_norm,
+                  seq.shared_out_.data(), inter, hidden, seq.expert_h_.data(), seq.expert_out_.data());
+    }
+  }
+
+  // Routed experts (now warmed by the overlapped prefetch), into `out`.
   std::vector<WeightRef> g_w, u_w, d_w;
   std::vector<float> w_w;
-  g_w.reserve(kt);
+  g_w.reserve(k);
   for (int64_t i = 0; i < k; ++i) {
     ExpertHandle h = experts_->acquire(layer, idx[i]);
     if (!h.valid()) throw std::runtime_error("expert acquire failed");
     g_w.push_back(h.gate); u_w.push_back(h.up); d_w.push_back(h.down);
     w_w.push_back(wts[i]);
   }
-  std::string sw13n = layer_name(layer, "mlp.shared_experts.shared_w13_weight");
-  std::string sw2n = layer_name(layer, "mlp.shared_experts.shared_w2_weight");
-  if (n_shared > 0 && st_.has(sw13n) && st_.has(sw2n)) {
-    for (int64_t j = 0; j < n_shared; ++j) {
-      ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, cfg.moe_intermediate, cfg.hidden_size,
-                                    /*interleaved=*/true);  // shared experts use separate gate/up
-      if (!sh.valid()) break;
-      g_w.push_back(sh.gate); u_w.push_back(sh.up); d_w.push_back(sh.down);
-      w_w.push_back(wts[k + j]);
-    }
-  }
   moe_experts(g_w.data(), u_w.data(), d_w.data(), w_w.data(), (int)g_w.size(), h_norm, out,
-              cfg.moe_intermediate, cfg.hidden_size, seq.expert_h_.data(), seq.expert_out_.data());
+              inter, hidden, seq.expert_h_.data(), seq.expert_out_.data());
+
+  if (have_shared) for (int64_t j = 0; j < hidden; ++j) out[j] += seq.shared_out_[j];
 
   // Record this token's picks so the next token's whole-forward prefetch (in
   // Model::forward) can fault these experts in ahead of compute.

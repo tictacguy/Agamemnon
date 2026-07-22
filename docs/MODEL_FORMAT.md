@@ -59,9 +59,21 @@ automatically:
   ~2% lower error at 2-bit — the grid is the limit, not outliers — so they are
   not used here; they pay off at int8/bf16, not int2.)
 
+- **vq2** — *vector-quantized* 2-bit (`--dtype vq2`, experimental): each 4-weight
+  tuple is one byte indexing a per-expert 256-entry codebook of 4-vectors (2 bpw)
+  + per-group scale. Quantizing tuples jointly captures correlations a scalar
+  2-bit grid cannot, so it breaks the ~34% scalar floor (measured ~47%→17% recon
+  on correlated weights). Runtime decode is a fast LUT gather; the brute-force
+  quantize is slow on large tensors, so `--dtype auto` never selects it.
+
 `--dtype auto` selects the highest precision whose whole expert set fits ~80% of
 RAM (int8 → int4 → int2), so the model stays resident and decode becomes
 compute-bound instead of disk-bound.
+
+The int4 expert path serves through an **integer int8×int4 dot** (activation
+quantized to int8 once per projection, dotted in the integer domain with the
+zero-point folded out) — the fast CPU kernel. `AGA_NO_I8ACT=1` reverts to the
+fp32 path; `AGA_NO_SIMD=1` forces the scalar reference (both for A/B validation).
 
 ### Mixed precision by expert popularity (`--mixed`)
 
@@ -82,6 +94,17 @@ int4, the cold tail drops to int2. Flow:
 
 Storage is the true sum (no double-storing): `int4·hot + int2·cold`. Raise
 `--hi-frac` for more quality (bigger), lower it to fit tighter RAM.
+
+### Activation-aware quantization (`--imatrix`)
+
+`aga-run --imatrix-out imatrix.json` accumulates, per MoE layer, the sum of
+squared activations over the expert-FFN input (post `mlp_norm`) across the
+calibration prompts — the columns inference actually drives hard. `quantize.py
+--imatrix imatrix.json` then biases the int2 per-expert codebook fit toward those
+columns (weighted Lloyd), spending its 4 levels where error is paid. This is
+**quantize-time only**: the stored format (codes + scale + codebook) and the CPU
+kernels are unchanged, so it is a free quality gain at serve time. Collect both
+in one pass: `aga-run … --freq-out expert_freq.json --imatrix-out imatrix.json`.
 
 ## Tensor names (Inkling)
 

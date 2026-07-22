@@ -39,6 +39,13 @@ class MmapFile {
   void advise_random() const;
   void advise_sequential() const;
 
+  // Actively pull [offset, offset+len) into the OS page cache with large
+  // sequential `pread`s (into a throwaway buffer). Unlike madvise(WILLNEED),
+  // this is synchronous and saturates the device queue when run from several
+  // threads at once — the basis of the background expert prefetcher. A later
+  // mmap access by the compute threads then hits RAM instead of faulting.
+  void warm(size_t offset, size_t len) const;
+
   // Pin/unpin a range in physical RAM (mlock/munlock). Used to keep the hottest
   // experts resident regardless of page-cache pressure. Returns false if the
   // OS refused (e.g. RLIMIT_MEMLOCK); callers should treat that as non-fatal.

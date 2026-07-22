@@ -58,6 +58,46 @@ ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size
            total_experts ? 100.0 * std::min(capacity_, total_experts) / total_experts : 100.0,
            per / 1e6, dtype_to_string(wdt));
   load_hot_map();
+
+  // Spin up the background prefetch pool (env AGA_PREFETCH_THREADS, default 8,
+  // 0 disables). These threads pread-warm predicted experts so their I/O
+  // overlaps compute — the fix for synchronous mmap faults stalling the workers.
+  int pf = 8;
+  if (const char* e = std::getenv("AGA_PREFETCH_THREADS")) { int v = std::atoi(e); if (v >= 0) pf = v; }
+  for (int i = 0; i < pf; ++i) pf_threads_.emplace_back([this] { prefetch_worker(); });
+  if (pf > 0) AGA_INFO("ExpertManager: %d background prefetch threads (pread warm)", pf);
+}
+
+ExpertManager::~ExpertManager() {
+  { std::lock_guard<std::mutex> lk(pf_mu_); pf_stop_ = true; }
+  pf_cv_.notify_all();
+  for (auto& t : pf_threads_) if (t.joinable()) t.join();
+}
+
+// Pull an expert's fused-weight bytes into the page cache (both tiers of a
+// mixed checkpoint handled via tier_of). Scales are tiny and left to fault.
+void ExpertManager::warm_expert(int64_t layer, int64_t e) const {
+  const char* suffix; int64_t idx; DType qt; int gs;
+  tier_of(layer, e, suffix, idx, qt, gs);
+  const int bits = dtype_bits(qt == DType::Unknown ? cfg_.weight_dtype : qt);
+  const int64_t w13b = 2 * inter_ * hidden_ * bits / 8;
+  const int64_t w2b = hidden_ * inter_ * bits / 8;
+  st_->warm_range(w13_name(layer) + suffix, w13b * idx, w13b);
+  st_->warm_range(w2_name(layer) + suffix, w2b * idx, w2b);
+}
+
+void ExpertManager::prefetch_worker() {
+  for (;;) {
+    int64_t job;
+    {
+      std::unique_lock<std::mutex> lk(pf_mu_);
+      pf_cv_.wait(lk, [this] { return pf_stop_ || !pf_queue_.empty(); });
+      if (pf_stop_ && pf_queue_.empty()) return;
+      job = pf_queue_.front();
+      pf_queue_.pop_front();
+    }
+    warm_expert(job / cfg_.n_routed_experts, job % cfg_.n_routed_experts);
+  }
 }
 
 std::string ExpertManager::w13_name(int64_t layer) const {
@@ -136,7 +176,7 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
   }
 
   const int bits = dtype_bits(qt);
-  const bool grouped = (qt == DType::I4 || qt == DType::NF4 || qt == DType::I2);
+  const bool grouped = (qt == DType::I4 || qt == DType::NF4 || qt == DType::I2 || qt == DType::VQ2);
   const SafeTensors::View* w13s = st_->find(n13 + ".scale");
   const SafeTensors::View* w2s = st_->find(n2 + ".scale");
   const SafeTensors::View* w13z = st_->find(n13 + ".zero");
@@ -157,13 +197,14 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
   h.up = {w13b + (hidden_ * bits) / 8, w13sc + ng13,
           w13ze ? w13ze + ng13 : nullptr, inter_, hidden_, g, qt, 2};
   h.down = {w2b, w2sc, w2ze, hidden_, inter_, g, qt, 1};
-  if (qt == DType::I2) {  // optional per-expert adaptive codebook (4 levels)
+  if (qt == DType::I2 || qt == DType::VQ2) {  // per-expert codebook (4 or 256*4 floats)
+    const int64_t ncb = qt == DType::VQ2 ? 256 * 4 : 4;
     if (const SafeTensors::View* cb = st_->find(n13 + ".codebook")) {
-      const float* c = reinterpret_cast<const float*>(cb->data) + e * 4;
+      const float* c = reinterpret_cast<const float*>(cb->data) + e * ncb;
       h.gate.codebook = c; h.up.codebook = c;
     }
     if (const SafeTensors::View* cb = st_->find(n2 + ".codebook"))
-      h.down.codebook = reinterpret_cast<const float*>(cb->data) + e * 4;
+      h.down.codebook = reinterpret_cast<const float*>(cb->data) + e * ncb;
   }
   return h;
 }
@@ -225,13 +266,23 @@ ExpertHandle ExpertManager::acquire(int64_t layer, int64_t expert) {
 }
 
 void ExpertManager::prefetch(int64_t layer, int64_t expert) {
-  std::lock_guard<std::mutex> lock(mu_);
-  Slot& s = slots_[key(layer, expert)];
-  if (s.resident) return;
-  advise(layer, expert, /*willneed=*/true);
-  s.resident = true;
-  ++stats_.prefetches;
-  evict_if_needed_locked();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    Slot& s = slots_[key(layer, expert)];
+    if (s.resident) return;  // already loaded/queued -> nothing to do
+    s.resident = true;       // reserve the slot (also dedups re-enqueues)
+    ++stats_.prefetches;
+    evict_if_needed_locked();
+  }
+  // Hand the actual load to the background pool (pread warm). If the pool is
+  // disabled, fall back to a madvise hint so behavior degrades gracefully.
+  if (!pf_threads_.empty()) {
+    std::lock_guard<std::mutex> lk(pf_mu_);
+    if (pf_queue_.size() < 4096) pf_queue_.push_back(key(layer, expert));
+    pf_cv_.notify_one();
+  } else {
+    advise(layer, expert, /*willneed=*/true);
+  }
 }
 
 void ExpertManager::set_pinned(int64_t layer, int64_t expert, bool pinned) {

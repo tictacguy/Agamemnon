@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace aga {
 
@@ -75,6 +76,21 @@ void MmapFile::advise_dontneed(size_t offset, size_t len) const {
   size_t start = page_align_down(offset);
   len = std::min(len + (offset - start), size_ - start);
   madvise(static_cast<char*>(data_) + start, len, MADV_DONTNEED);
+}
+
+void MmapFile::warm(size_t offset, size_t len) const {
+  if (fd_ < 0 || offset >= size_) return;
+  if (offset + len > size_) len = size_ - offset;
+  static thread_local std::vector<char> buf;
+  constexpr size_t kChunk = 1u << 20;  // 1 MiB sequential reads
+  if (buf.size() < kChunk) buf.resize(kChunk);
+  size_t pos = 0;
+  while (pos < len) {
+    size_t want = std::min(kChunk, len - pos);
+    ssize_t n = pread(fd_, buf.data(), want, static_cast<off_t>(offset + pos));
+    if (n <= 0) break;  // EOF/error: best-effort, give up quietly
+    pos += static_cast<size_t>(n);
+  }
 }
 
 void MmapFile::advise_random() const {

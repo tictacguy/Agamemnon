@@ -37,6 +37,7 @@ class SequenceState {
   // regions per MoE layer (not 3 per expert) to amortize thread-pool overhead.
   std::vector<float> expert_h_;    // [(k+shared) * moe_intermediate]
   std::vector<float> expert_out_;  // [(k+shared) * hidden]
+  std::vector<float> shared_out_;  // [hidden] shared-expert output (overlap buffer)
   // Short-conv history: per layer, (K-1) recent inputs (oldest first) for the
   // attn-input, MLP-input, K and V conv sites. Empty unless use_sconv.
   std::vector<std::vector<float>> conv_attn_, conv_mlp_, conv_k_, conv_v_;
@@ -59,6 +60,13 @@ class Model {
   void forward(SequenceState& seq, int64_t token, float* logits);
   void set_prefetch_enabled(bool on) { prefetch_enabled_ = on; }
 
+  // Importance-matrix calibration: accumulate per-layer sum(x^2) over the expert
+  // FFN input (post mlp_norm) across tokens. The quantizer weights its codebook
+  // and scale fit by this so bits are spent on the columns inference actually
+  // uses (activation-aware, llama.cpp imatrix idea) — quantize-time only.
+  void enable_imatrix();
+  void dump_imatrix(const std::string& path) const;
+
  private:
   Model() = default;
   void attention(SequenceState& seq, int64_t layer, const float* h_norm, float* out);
@@ -77,6 +85,8 @@ class Model {
   std::string embed_name_, lm_head_name_, final_norm_name_, embed_norm_name_;
   bool tied_lm_head_ = false;
   bool prefetch_enabled_ = true;
+  bool collect_imatrix_ = false;
+  mutable std::vector<std::vector<double>> imatrix_;  // [layer][hidden] sum(x^2)
 };
 
 }  // namespace aga

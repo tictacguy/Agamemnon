@@ -159,7 +159,7 @@ static const char* arg(int argc, char** argv, int& i) {
 }
 
 int main(int argc, char** argv) {
-  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out;
+  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
   bool show_stats = false, self_check = false, chat = false, max_tokens_set = false;
@@ -181,6 +181,7 @@ int main(int argc, char** argv) {
     else if (a == "--device") device = arg(argc, argv, i);
     else if (a == "--self-check") self_check = true;
     else if (a == "--freq-out") freq_out = arg(argc, argv, i);  // calibration: dump expert usage
+    else if (a == "--imatrix-out") imatrix_out = arg(argc, argv, i);  // calibration: activation energy
     else if (a == "--stats") show_stats = true;
     else if (a == "-h" || a == "--help") { usage(); return 0; }
     else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); usage(); return 2; }
@@ -195,6 +196,7 @@ int main(int argc, char** argv) {
   try {
     auto engine = InferenceEngine::load(model_dir, device);
     auto tok = Tokenizer::load(model_dir, engine->config());
+    if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy
     if (chat) return chat_repl(*engine, *tok, opts, effort, profile);
 
     std::vector<int> prompt_ids;
@@ -223,6 +225,10 @@ int main(int argc, char** argv) {
     if (!freq_out.empty()) {
       engine->dump_expert_frequencies(freq_out);
       std::fprintf(stderr, "[aga] expert frequencies -> %s\n", freq_out.c_str());
+    }
+    if (!imatrix_out.empty()) {
+      engine->dump_imatrix(imatrix_out);
+      std::fprintf(stderr, "[aga] importance matrix -> %s\n", imatrix_out.c_str());
     }
 
     if (show_stats) {

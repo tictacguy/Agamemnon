@@ -79,6 +79,33 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
       slice per-tier at runtime. ~int4 quality at ~int2 size — beats the RAM wall.
 - [x] **Interactive chat REPL** + native `agamemnon chat|serve|setup|install`
       launcher with positional profiles (`agamemnon chat fullspeed`).
+- [x] **Background pread prefetcher** : a thread pool pread-warms the
+      predicted experts into the page cache so their I/O overlaps compute instead
+      of stalling the workers on synchronous mmap faults (gives the disk queue depth).
+- [x] **imatrix (activation-aware) quantization** :
+      `aga-run --imatrix-out` collects per-layer activation energy; `quantize.py
+      --imatrix` biases the int2 codebook fit toward the columns inference uses.
+      Quantize-time only — the runtime format/kernels are unchanged.
+
+## Compute & quality (done)
+
+- [x] **Integer int8×int4 dot** (the fast expert path): the activation is quantized
+      to int8 once per projection and dotted against int4 codes in the integer
+      domain (AVX2 `maddubs`, VNNI-ready), zero-point folded out; router weight
+      folded into SwiGLU, down accumulated straight into `out` (no serial fold).
+      `AGA_NO_I8ACT` forces the fp32 path, `AGA_NO_SIMD` the scalar dot (A/B).
+- [x] **Shared-expert / routed-load overlap**: the router's picks are handed to the
+      background prefetcher immediately, the always-resident shared experts compute
+      while the routed experts stream, then routed runs and the two sum.
+- [x] **VQ2 — vector-quantized 2-bit** (`--dtype vq2`): 4-weight tuples index a
+      per-expert 256-entry codebook (2 bpw) + per-group scale. Captures the
+      correlations a scalar 2-bit grid can't (measured: 47%→17% recon on correlated
+      weights). Fast LUT decode at runtime; brute-force quantize is slow at scale
+      (experimental — `--dtype auto` never picks it).
+- [ ] **Expert-major batched prefill** (CSR bucketing): read each weight row once
+      per token batch instead of once per token — needs a batched multi-token
+      forward path (attention + MoE); the single remaining big lever, deferred
+      pending that infrastructure + on-hardware validation.
 - [x] **Interactive chat REPL** (`agamemnon chat` / `aga-run --chat`): keeps the
       KV cache across turns, streams the reply, prints per-turn timing/throughput.
 - [x] **Serving profiles** (`--profile fullspeed|balanced|fullquality`) tuning the

@@ -76,7 +76,122 @@ static float i4_row_dot_avx2(const uint8_t* w, const float* scales, const float*
   }
   return static_cast<float>(acc);
 }
+static inline int32_t hsum_i32(__m256i v) {
+  __m128i lo = _mm256_castsi256_si128(v);
+  __m128i hi = _mm256_extracti128_si256(v, 1);
+  lo = _mm_add_epi32(lo, hi);
+  lo = _mm_hadd_epi32(lo, lo);
+  lo = _mm_hadd_epi32(lo, lo);
+  return _mm_cvtsi128_si32(lo);
+}
 #endif  // __AVX2__
+
+// ---------------------------------------------------------------------------
+// Integer int8×int4 dot (the fast expert path). The activation is quantized to
+// int8 once per projection (per-vector absmax scale) and dotted against the
+// int4 weight codes in the integer domain, with the per-group zero-point folded
+// out: dot_g = scale_g * xscale * ( Σ code·xq − zp_g · Σxq_g ). This turns the
+// hot loop into wide integer MACs instead of fp32 FMAs. Disable with AGA_NO_SIMD.
+// ---------------------------------------------------------------------------
+
+// Quantize x[cols] -> int8 xq[] + per-group sums gsum[]; returns the scale.
+static float quantize_activation_i8(const float* x, int64_t cols, int gs,
+                                    int8_t* xq, int32_t* gsum) {
+  float amax = 0.0f;
+  for (int64_t i = 0; i < cols; ++i) { float a = std::fabs(x[i]); if (a > amax) amax = a; }
+  const float xscale = amax > 0.0f ? amax / 127.0f : 1.0f;
+  const float inv = 1.0f / xscale;
+  const int64_t ng = (cols + gs - 1) / gs;
+  for (int64_t g = 0; g < ng; ++g) {
+    const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
+    int32_t s = 0;
+    for (int64_t k = lo; k < hi; ++k) {
+      int q = static_cast<int>(std::lround(x[k] * inv));
+      q = q > 127 ? 127 : (q < -127 ? -127 : q);
+      xq[k] = static_cast<int8_t>(q);
+      s += q;
+    }
+    gsum[g] = s;
+  }
+  return xscale;
+}
+
+// int4 weight row (rr, interleaved-aware) · int8 activation. Scalar reference.
+static inline float i4_dot_i8_scalar(const uint8_t* w, const float* scales, const float* zeros,
+                                     int64_t cols, int gs, const int8_t* xq,
+                                     const int32_t* gsum, float xscale) {
+  const int64_t ng = (cols + gs - 1) / gs;
+  double acc = 0.0;
+  for (int64_t g = 0; g < ng; ++g) {
+    const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
+    const float sc = scales ? scales[g] : 1.0f;
+    const float zp = zeros ? zeros[g] : 0.0f;
+    int32_t raw = 0;
+    for (int64_t k = lo; k < hi; ++k) {
+      uint8_t byte = w[k >> 1];
+      uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0x0F);
+      raw += static_cast<int>(code) * static_cast<int>(xq[k]);
+    }
+    acc += static_cast<double>(sc) * xscale * (static_cast<double>(raw) - static_cast<double>(zp) * gsum[g]);
+  }
+  return static_cast<float>(acc);
+}
+
+#if defined(__AVX2__)
+// AVX2 int8×int4: unpack 32 nibbles (16 bytes) into element order, maddubs with
+// 32 int8 activations, accumulate int32. ~4x the fp32-lane throughput.
+static float i4_dot_i8_avx2(const uint8_t* w, const float* scales, const float* zeros,
+                            int64_t cols, int gs, const int8_t* xq,
+                            const int32_t* gsum, float xscale) {
+  const int64_t ng = (cols + gs - 1) / gs;
+  const __m128i lowmask = _mm_set1_epi8(0x0F);
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  double acc = 0.0;
+  for (int64_t g = 0; g < ng; ++g) {
+    const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
+    const float sc = scales ? scales[g] : 1.0f;
+    const float zp = zeros ? zeros[g] : 0.0f;
+    const uint8_t* wp = w + (lo >> 1);
+    __m256i iacc = _mm256_setzero_si256();
+    int64_t k = lo;
+    for (; k + 32 <= hi; k += 32, wp += 16) {
+      __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp));
+      __m128i lo4 = _mm_and_si128(bytes, lowmask);                        // even-element codes
+      __m128i hi4 = _mm_and_si128(_mm_srli_epi16(bytes, 4), lowmask);     // odd-element codes
+      __m256i codes = _mm256_set_m128i(_mm_unpackhi_epi8(lo4, hi4),
+                                       _mm_unpacklo_epi8(lo4, hi4));      // element order
+      __m256i xqv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + k));
+      __m256i prod = _mm256_maddubs_epi16(codes, xqv);   // u8·s8 -> int16 pairs
+      iacc = _mm256_add_epi32(iacc, _mm256_madd_epi16(prod, ones16));
+    }
+    int32_t raw = hsum_i32(iacc);
+    for (; k < hi; ++k) {
+      uint8_t byte = w[k >> 1];
+      uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0x0F);
+      raw += static_cast<int>(code) * static_cast<int>(xq[k]);
+    }
+    acc += static_cast<double>(sc) * xscale * (static_cast<double>(raw) - static_cast<double>(zp) * gsum[g]);
+  }
+  return static_cast<float>(acc);
+}
+#endif
+
+// int4 row · int8-activation, honoring interleaved row_stride. Picks SIMD if built.
+static inline float i4_dot_i8(const WeightRef& W, int64_t r, const int8_t* xq,
+                              const int32_t* gsum, float xscale) {
+  const int64_t cols = W.cols;
+  const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
+  const int64_t rr = r * (W.row_stride > 0 ? W.row_stride : 1);
+  const int64_t ng = (cols + gs - 1) / gs;
+  const uint8_t* w = W.data + rr * ((cols + 1) / 2);
+  const float* sc = W.scales ? W.scales + rr * ng : nullptr;
+  const float* ze = W.zeros ? W.zeros + rr * ng : nullptr;
+#if defined(__AVX2__)
+  if (simd_enabled() && (gs % 32 == 0))
+    return i4_dot_i8_avx2(w, sc, ze, cols, gs, xq, gsum, xscale);
+#endif
+  return i4_dot_i8_scalar(w, sc, ze, cols, gs, xq, gsum, xscale);
+}
 
 // ---------------------------------------------------------------------------
 // Scalar dtype decoders
@@ -248,6 +363,23 @@ static inline float row_dot(const WeightRef& W, int64_t r, const float* x) {
       }
       break;
     }
+    case DType::VQ2: {
+      // 1 byte per 4-weight tuple indexes a 256-entry codebook of 4-vectors.
+      const uint8_t* w = W.data + rr * ((cols + 3) / 4);
+      const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
+      const int64_t n_groups = (cols + gs - 1) / gs;
+      const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* cb = W.codebook;  // [256][4]
+      for (int64_t g = 0; g < n_groups; ++g) {
+        const int64_t lo = g * gs, hi = std::min<int64_t>(cols, lo + gs);
+        const float scale = scales ? scales[g] : 1.0f;
+        double gacc = 0.0;
+        for (int64_t k = lo; k < hi; ++k)
+          gacc += cb[(size_t)w[k >> 2] * 4 + (k & 3)] * x[k];
+        acc += gacc * scale;
+      }
+      break;
+    }
     default:
       break;
   }
@@ -336,6 +468,19 @@ void dequant_row(const WeightRef& W, int64_t r, float* out) {
       }
       break;
     }
+    case DType::VQ2: {
+      const uint8_t* w = W.data + rr * ((cols + 3) / 4);
+      const int gs = W.group_size > 0 ? W.group_size : static_cast<int>(cols);
+      const int64_t n_groups = (cols + gs - 1) / gs;
+      const float* scales = W.scales ? W.scales + rr * n_groups : nullptr;
+      const float* cb = W.codebook;
+      for (int64_t k = 0; k < cols; ++k) {
+        const int g = static_cast<int>(k / gs);
+        const float scale = scales ? scales[g] : 1.0f;
+        out[k] = cb[(size_t)w[k >> 2] * 4 + (k & 3)] * scale;
+      }
+      break;
+    }
     default:
       for (int64_t k = 0; k < cols; ++k) out[k] = 0.0f;
       break;
@@ -386,6 +531,49 @@ void swiglu_ffn(const WeightRef& gate, const WeightRef& up, const WeightRef& dow
   });
 }
 
+// Fast all-int4 expert path: int8 activations + integer dot, router weight
+// folded into the SwiGLU output, down projection accumulated straight into out
+// (parallel over hidden rows — no serial weighted fold, no out_scratch).
+static void moe_experts_i8(const WeightRef* gate, const WeightRef* up, const WeightRef* down,
+                           const float* weights, int n, const float* x, float* out,
+                           int64_t inter, int64_t hidden, float* h_scratch) {
+  const int gs_g = gate[0].group_size > 0 ? gate[0].group_size : static_cast<int>(hidden);
+  const int64_t ng_g = (hidden + gs_g - 1) / gs_g;
+  std::vector<int8_t> xq(hidden);
+  std::vector<int32_t> gsum(ng_g);
+  const float xscale = quantize_activation_i8(x, hidden, gs_g, xq.data(), gsum.data());
+
+  parallel_for(static_cast<size_t>(n) * inter, [&](size_t b, size_t e2) {
+    for (size_t i = b; i < e2; ++i) {
+      const int64_t e = static_cast<int64_t>(i) / inter, r = static_cast<int64_t>(i) % inter;
+      const float g = i4_dot_i8(gate[e], r, xq.data(), gsum.data(), xscale);
+      const float u = i4_dot_i8(up[e], r, xq.data(), gsum.data(), xscale);
+      h_scratch[i] = silu(g) * u * weights[e];  // router weight folded in here
+    }
+  });
+
+  const int gs_d = down[0].group_size > 0 ? down[0].group_size : static_cast<int>(inter);
+  const int64_t ng_d = (inter + gs_d - 1) / gs_d;
+  std::vector<int8_t> hq(static_cast<size_t>(n) * inter);
+  std::vector<int32_t> hgsum(static_cast<size_t>(n) * ng_d);
+  std::vector<float> hxs(n);
+  parallel_for(static_cast<size_t>(n), [&](size_t b, size_t e2) {
+    for (size_t e = b; e < e2; ++e)
+      hxs[e] = quantize_activation_i8(h_scratch + e * inter, inter, gs_d,
+                                      hq.data() + e * inter, hgsum.data() + e * ng_d);
+  });
+
+  parallel_for(static_cast<size_t>(hidden), [&](size_t b, size_t e2) {
+    for (size_t j = b; j < e2; ++j) {
+      float acc = 0.0f;
+      for (int e = 0; e < n; ++e)
+        acc += i4_dot_i8(down[e], static_cast<int64_t>(j), hq.data() + static_cast<size_t>(e) * inter,
+                         hgsum.data() + static_cast<size_t>(e) * ng_d, hxs[e]);
+      out[j] = acc;
+    }
+  });
+}
+
 void moe_experts(const WeightRef* gate, const WeightRef* up, const WeightRef* down,
                  const float* weights, int n, const float* x, float* out,
                  int64_t inter, int64_t hidden, float* h_scratch, float* out_scratch) {
@@ -394,6 +582,17 @@ void moe_experts(const WeightRef* gate, const WeightRef* up, const WeightRef* do
   // accepts the work; otherwise fall through to the CPU path.
   if (MoeExpertsFn fn = moe_backend()) {
     if (fn(gate, up, down, weights, n, x, out, inter, hidden)) return;
+  }
+  // Fast path: every active expert is int4 -> int8-activation integer dot.
+  // (Mixed hot-int4/cold-int2 sets fall through to the generic path.)
+  static const bool i8_off = std::getenv("AGA_NO_I8ACT") != nullptr;
+  if (!i8_off) {
+    bool all_i4 = true;
+    for (int e = 0; e < n; ++e)
+      if (gate[e].dtype != DType::I4 || up[e].dtype != DType::I4 || down[e].dtype != DType::I4) {
+        all_i4 = false; break;
+      }
+    if (all_i4) { moe_experts_i8(gate, up, down, weights, n, x, out, inter, hidden, h_scratch); return; }
   }
   // Region A: all experts' gate+up, over the flattened [n * inter] row space.
   parallel_for(static_cast<size_t>(n) * inter, [&](size_t begin, size_t end) {

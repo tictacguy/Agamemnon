@@ -72,6 +72,10 @@ class SafeTensors {
   void advise_range(const std::string& name, int64_t byte_off, int64_t nbytes,
                     bool willneed) const;
 
+  // Actively warm [byte_off, byte_off+nbytes) of a tensor into the page cache
+  // via pread (see MmapFile::warm). Used by the background expert prefetcher.
+  void warm_range(const std::string& name, int64_t byte_off, int64_t nbytes) const;
+
  private:
   bool index_shard(int shard);  // parse header of shards_[shard], register tensors
 

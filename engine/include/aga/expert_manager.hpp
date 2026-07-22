@@ -10,9 +10,12 @@
 // ~975B model out of ~250 GB of RAM.
 #pragma once
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -48,6 +51,7 @@ class ExpertManager {
   // `st` must outlive the manager. `max_resident` bounds how many expert slices
   // are advised-resident at once (0 => auto-size from RAM).
   ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size_t max_resident = 0);
+  ~ExpertManager();
 
   // Point WeightRefs at expert e's slice and fault it in. Cheap: no copy.
   ExpertHandle acquire(int64_t layer, int64_t expert);
@@ -80,8 +84,19 @@ class ExpertManager {
   void tier_of(int64_t layer, int64_t expert, const char*& suffix, int64_t& idx,
                DType& qt, int& gs) const;
   void advise(int64_t layer, int64_t expert, bool willneed) const;
+  void warm_expert(int64_t layer, int64_t expert) const;  // pread the expert's bytes into page cache
   void evict_if_needed_locked();
   void load_hot_map();
+
+  // Background prefetch pool: predicted experts are pread-warmed here so their
+  // I/O overlaps the forward's compute instead of stalling the compute threads
+  // on synchronous page faults.
+  void prefetch_worker();
+  std::vector<std::thread> pf_threads_;
+  std::deque<int64_t> pf_queue_;  // key(l,e) jobs
+  mutable std::mutex pf_mu_;
+  std::condition_variable pf_cv_;
+  bool pf_stop_ = false;
 
   const SafeTensors* st_;
   ModelConfig cfg_;

@@ -34,6 +34,8 @@ class CpuEngine : public InferenceEngine {
   void dump_expert_frequencies(const std::string& path) override {
     model_->experts().dump_frequencies(path);
   }
+  void enable_imatrix() override { model_->enable_imatrix(); }
+  void dump_imatrix(const std::string& path) override { model_->dump_imatrix(path); }
 
  private:
   std::unique_ptr<Model> model_;

@@ -39,6 +39,10 @@ class InferenceEngine {
   // Dump per-expert selection counts (for the mixed-precision calibrator).
   virtual void dump_expert_frequencies(const std::string& /*path*/) {}
 
+  // Importance-matrix calibration (activation-aware quantization).
+  virtual void enable_imatrix() {}
+  virtual void dump_imatrix(const std::string& /*path*/) {}
+
   // Loads a model and picks a backend. `device` is "cpu", "cuda", or "auto"
   // (CUDA if built with -DAGA_CUDA and a GPU is present, else CPU).
   static std::unique_ptr<InferenceEngine> load(const std::string& model_dir,

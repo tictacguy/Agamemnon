@@ -167,4 +167,12 @@ void SafeTensors::advise_range(const std::string& name, int64_t byte_off, int64_
   else m.advise_dontneed(off, nbytes);
 }
 
+void SafeTensors::warm_range(const std::string& name, int64_t byte_off, int64_t nbytes) const {
+  const View* v = find(name);
+  if (!v || v->shard < 0 || byte_off < 0 || byte_off + nbytes > v->nbytes) return;
+  const MmapFile& m = *shards_[v->shard];
+  m.warm(static_cast<size_t>(v->data - m.data()) + static_cast<size_t>(byte_off),
+         static_cast<size_t>(nbytes));
+}
+
 }  // namespace aga

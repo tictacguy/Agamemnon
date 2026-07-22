@@ -97,22 +97,25 @@ NF2_CODEBOOK = np.array([-1.5104, -0.4528, 0.4528, 1.5104], np.float32)
 NF2_BOUNDS = np.array([-0.9816, 0.0, 0.9816], np.float32)
 
 
-def fit_codebook_i2(z):
-    """1D k-means (Lloyd) for 4 levels on normalized values z, seeded from NF2."""
+def fit_codebook_i2(z, w=None):
+    """1D weighted k-means (Lloyd) for 4 levels on normalized values z, seeded
+    from NF2. `w` = optional per-sample importance (imatrix) weights."""
     cb = NF2_CODEBOOK.astype(np.float64).copy()
     for _ in range(20):
         a = np.abs(z[:, None] - cb[None, :]).argmin(1)
         for k in range(4):
             m = a == k
             if m.any():
-                cb[k] = z[m].mean()
+                cb[k] = np.average(z[m], weights=w[m]) if w is not None else z[m].mean()
         cb.sort()
     return cb.astype(np.float32)
 
 
-def quant_int2_expert(w, gs):
+def quant_int2_expert(w, gs, imp=None):
     """One expert [R,C] f32 -> codes [R,C] uint8[0,3], scale [R,ng], adaptive
-    per-expert 4-level codebook [4]. Scale = per-group std; codes = nearest level."""
+    per-expert 4-level codebook [4]. Scale = per-group std; codes = nearest level.
+    `imp` = optional per-input-column importance (imatrix) that biases the
+    codebook fit toward the columns inference actually uses."""
     R, C = w.shape
     ng = (C + gs - 1) // gs
     scale = np.ones((R, ng), np.float32)
@@ -125,9 +128,14 @@ def quant_int2_expert(w, gs):
         scale[:, g] = s
         z[:, lo:hi] = blk / s[:, None]
     flat = z.reshape(-1)
-    samp = flat[:: max(1, flat.size // 100000)]   # subsample for the fit (cheap)
-    cb = fit_codebook_i2(samp)
-    bnd = (cb[:-1] + cb[1:]) / 2.0                 # decision boundaries
+    step = max(1, flat.size // 100000)
+    samp = flat[::step]                             # subsample for the fit (cheap)
+    wsamp = None
+    if imp is not None:
+        wcol = np.asarray(imp, np.float64) + 1e-9   # per-column importance
+        wsamp = np.broadcast_to(wcol, (R, C)).reshape(-1)[::step]
+    cb = fit_codebook_i2(samp, wsamp)
+    bnd = (cb[:-1] + cb[1:]) / 2.0                  # decision boundaries
     codes = np.digitize(z, bnd).astype(np.uint8)
     return codes, scale, cb
 
@@ -150,7 +158,7 @@ def quant_int8_row(row2d):
     return codes, s.reshape(-1).astype(np.float32)
 
 
-def quantize_expert_mixed(entry, hot_ids, gs_hi, gs_lo):
+def quantize_expert_mixed(entry, hot_ids, gs_hi, gs_lo, imp=None):
     """Split a fused expert tensor [E,R,C] into a hot tier (int4) and a cold tier
     (int2, NF2 adaptive). Returns suffixed (name, dtype, array) outputs."""
     E, R, C = entry["shape"]
@@ -173,9 +181,41 @@ def quantize_expert_mixed(entry, hot_ids, gs_hi, gs_lo):
     cs = np.zeros((len(cold), R, ng2), np.float32); ccb = np.zeros((len(cold), 4), np.float32)
     for i, e in enumerate(cold):
         w = to_f32(entry, read_raw(entry, e * peb, peb)).reshape(R, C)
-        c, s, cb = quant_int2_expert(w, gs_lo); cp[i] = pack_int2(c); cs[i] = s; ccb[i] = cb
+        c, s, cb = quant_int2_expert(w, gs_lo, imp); cp[i] = pack_int2(c); cs[i] = s; ccb[i] = cb
     out += [(".cold", "U8", cp), (".cold.scale", "F32", cs), (".cold.codebook", "F32", ccb)]
     return out
+
+
+def quant_vq2_expert(w, gs, iters=10, sample=20000):
+    """Vector-quantized 2-bit: each 4-weight tuple -> index into a per-expert
+    256-entry codebook (8 bits / 4 weights = 2 bpw), + per-group std scale.
+    Captures 4-dim correlations a scalar codebook can't, breaking the ~34% floor.
+    NOTE: brute-force nearest assignment is slow on large tensors (runtime decode
+    is fast); this is an experimental quality path, not the auto default."""
+    R, C = w.shape
+    assert C % 4 == 0, "VQ2 needs the input dim divisible by 4"
+    ng = (C + gs - 1) // gs
+    scale = np.ones((R, ng), np.float32)
+    z = np.empty_like(w)
+    for g in range(ng):
+        lo, hi = g * gs, min((g + 1) * gs, C)
+        blk = w[:, lo:hi]; s = blk.std(1); s = np.where(s == 0, 1.0, s).astype(np.float32)
+        scale[:, g] = s; z[:, lo:hi] = blk / s[:, None]
+    T = z.reshape(R * (C // 4), 4)
+    rng = np.random.default_rng(0)
+    samp = T[rng.choice(len(T), min(sample, len(T)), replace=False)]
+    cb = samp[rng.choice(len(samp), 256, replace=len(samp) < 256)].astype(np.float64)
+    for _ in range(iters):
+        a = ((samp[:, None, :] - cb[None, :, :]) ** 2).sum(2).argmin(1)
+        for kk in range(256):
+            m = a == kk
+            if m.any():
+                cb[kk] = samp[m].mean(0)
+    idx = np.empty(len(T), np.uint8)
+    for i in range(0, len(T), 100000):
+        chunk = T[i:i + 100000]
+        idx[i:i + 100000] = ((chunk[:, None, :] - cb[None, :, :]) ** 2).sum(2).argmin(1).astype(np.uint8)
+    return idx.reshape(R, C // 4), scale, cb.astype(np.float32).reshape(-1)
 
 
 def st_write(path, tensors):
@@ -193,7 +233,7 @@ def st_write(path, tensors):
             f.write(b)
 
 
-def quantize_expert_tensor(entry, dtype, gs):
+def quantize_expert_tensor(entry, dtype, gs, imp=None):
     """Fused expert tensor [E,R,C] -> list of (suffix, dtype_str, array), streaming per expert."""
     E, R, C = entry["shape"]
     esz = 2 if entry["dtype"] in ("BF16", "F16") else 4
@@ -211,8 +251,18 @@ def quantize_expert_tensor(entry, dtype, gs):
         codebook = np.zeros((E, 4), np.float32)   # per-expert adaptive 4 levels
         for e in range(E):
             w = to_f32(entry, read_raw(entry, e * per_expert_bytes, per_expert_bytes)).reshape(R, C)
-            c, s, cb = quant_int2_expert(w, gs)
+            c, s, cb = quant_int2_expert(w, gs, imp)
             packed[e] = pack_int2(c); scale[e] = s; codebook[e] = cb
+        return [("", "U8", packed), (".scale", "F32", scale), (".codebook", "F32", codebook)]
+    elif dtype == "vq2":
+        ng = (C + gs - 1) // gs
+        packed = np.zeros((E, R * (C // 4)), np.uint8)
+        scale = np.zeros((E, R, ng), np.float32)
+        codebook = np.zeros((E, 256 * 4), np.float32)  # per-expert 256x4 codebook
+        for e in range(E):
+            w = to_f32(entry, read_raw(entry, e * per_expert_bytes, per_expert_bytes)).reshape(R, C)
+            c, s, cb = quant_vq2_expert(w, gs)
+            packed[e] = c.reshape(-1); scale[e] = s; codebook[e] = cb
         return [("", "U8", packed), (".scale", "F32", scale), (".codebook", "F32", codebook)]
     else:  # int4
         ng = (C + gs - 1) // gs
@@ -229,12 +279,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--dtype", default="auto", choices=["auto", "int2", "int4", "int8"])
+    ap.add_argument("--dtype", default="auto", choices=["auto", "int2", "vq2", "int4", "int8"])
     ap.add_argument("--group-size", type=int, default=128)
     # Mixed precision by expert popularity: hot experts -> int4, cold tail -> int2.
     ap.add_argument("--mixed", action="store_true", help="split experts hot(int4)/cold(int2) by usage")
     ap.add_argument("--freq", help="expert-usage JSON from `aga-run --freq-out` (calibration)")
     ap.add_argument("--hi-frac", type=float, default=0.15, help="fraction of experts kept at int4")
+    ap.add_argument("--imatrix", help="importance matrix JSON from `aga-run --imatrix-out` (activation-aware)")
     args = ap.parse_args()
 
     cfg = json.load(open(os.path.join(args.src, "config.json")))
@@ -284,6 +335,13 @@ def main():
                 hot_by_layer[L] = list(range(K))  # no data -> arbitrary but valid
         print(f"[mixed] hot={K}/{n_exp} experts/layer at int4, rest int2")
 
+    # Optional importance matrix (per-MoE-layer, per-hidden-column activation energy).
+    imat = {}
+    if args.imatrix:
+        raw = json.load(open(args.imatrix))
+        imat = {int(L): np.asarray(v, np.float64) for L, v in raw.get("layers", {}).items()}
+        print(f"[imatrix] loaded importance for {len(imat)} layers -> activation-aware int2 fit")
+
     os.makedirs(args.out, exist_ok=True)
     print(f"indexing {args.src} ...")
     idx = index_safetensors(args.src)
@@ -307,16 +365,20 @@ def main():
         for name in names:
             e = idx[name]
             L = int(name.split(".layers.")[1].split(".")[0]) if ".layers." in name else -1
+            # imatrix applies to gate/up (w13, cols == hidden); its length must match cols.
+            imp = imat.get(L) if name.endswith("w13_weight") else None
+            if imp is not None and len(imp) != e["shape"][-1]:
+                imp = None
             if args.mixed and name.endswith(routed):
                 # routed experts -> hot(int4)/cold(int2) split
-                for suf, dt, arr in quantize_expert_mixed(e, hot_by_layer.get(L, []), gs_hi, gs_lo):
+                for suf, dt, arr in quantize_expert_mixed(e, hot_by_layer.get(L, []), gs_hi, gs_lo, imp):
                     out.append((name + suf, dt, arr))
             elif args.mixed and name.endswith(EXPERT_SUFFIXES):
                 # shared experts (always active) -> uniform int4
                 for suf, dt, arr in quantize_expert_tensor(e, "int4", gs_hi):
                     out.append((name + suf, dt, arr))
             elif name.endswith(EXPERT_SUFFIXES):
-                for suf, dt, arr in quantize_expert_tensor(e, dtype, gs):
+                for suf, dt, arr in quantize_expert_tensor(e, dtype, gs, imp):
                     out.append((name + suf, dt, arr))
             else:  # copy through (bf16/f32) as-is
                 raw = read_raw(e)
@@ -342,7 +404,7 @@ def main():
                    "layers": {str(L): hot_by_layer[L] for L in sorted(hot_by_layer)}},
                   open(os.path.join(args.out, "hot_map.json"), "w"))
     else:
-        json.dump({"expert_qtype": dtype, "group_size": gs if dtype in ("int4", "int2") else 0},
+        json.dump({"expert_qtype": dtype, "group_size": gs if dtype in ("int4", "int2", "vq2") else 0},
                   open(os.path.join(args.out, "quant.json"), "w"))
     for fn in ("tokenizer_config.json", "generation_config.json", "special_tokens_map.json",
                "chat_template.jinja"):
