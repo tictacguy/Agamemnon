@@ -47,9 +47,21 @@ faulting them in only when the router asks for them. On top of that, agamemnon:
   configurable fraction of your RAM (`AGA_RAM_FRACT`, ~85–95% on a dedicated box);
 - **pins the hot experts** — after each prompt it protects the ~60% most-used
   experts so a burst of cold reads can't evict the set the conversation reuses;
-- **prefetches across tokens** — decode routes similarly step to step, so at the
-  start of each forward it kicks async reads for the previous token's per-layer
-  experts, overlapping their I/O with compute.
+- **prefetches in the background** — a `pread` thread pool warms the experts a
+  step is likely to need (the previous token's per-layer picks) into the page
+  cache, giving the disk real queue depth and overlapping I/O with compute instead
+  of stalling the math threads on synchronous page faults;
+- **overlaps shared and routed experts** — the moment the router picks, the routed
+  experts' load is kicked off and the always-resident shared experts are computed
+  while they stream in.
+
+**Compute.** int4 experts serve through an **integer int8×int4 dot**: the
+activation is quantized to int8 once per projection and multiplied against the
+int4 codes in the integer domain (AVX2/VNNI), with the zero-point folded out of
+the inner loop — far more work per cycle than fp32 FMAs. Prefill is **batched
+expert-major**: the prompt is processed in chunks and each expert's weight rows
+are read once and reused across every token in the chunk that routed to it (chunk
+size is hardware-driven; `AGA_PREFILL_CHUNK` overrides).
 
 **Hardware-driven quantization.** The experts are the only thing that streams, so
 `tools/quantize.py` quantizes *only* them and picks the width from your RAM: it
@@ -57,8 +69,12 @@ keeps the highest precision whose whole expert set still fits (**int8 → int4 �
 int2**, ~2/4/8× smaller than bf16), so the set stays resident and you become
 compute-bound instead of disk-bound. Codes are dequantized on the fly inside the
 math kernels — a cold expert is never expanded to full precision just to be
-multiplied once. Attention, norms and embeddings stay bf16. int2 uses a
-non-uniform, per-expert **adaptive** codebook; int4 uniform; int8 per-row.
+multiplied once. Attention, norms and embeddings stay bf16. int8 is per-row;
+int4 uniform per-group; **int2** uses a non-uniform, per-expert **adaptive**
+codebook; **vq2** (experimental) vector-quantizes 4-weight tuples against a
+256-entry codebook to beat the scalar 2-bit floor. An optional **importance
+matrix** (`aga-run --imatrix-out` → `quantize.py --imatrix`) makes the low-bit
+fit activation-aware — quantize-time only, no runtime cost.
 
 **Mixed precision by popularity.** Because routing is skewed, `--mixed` keeps the
 *hot* experts (by measured usage) at int4 and the *cold* tail at int2 — ~int4
@@ -69,6 +85,13 @@ fullspeed` uses it automatically. This is the lever that best beats the RAM wall
 
 The practical upshot: the hot experts and the KV cache stay close to the compute,
 the long tail stays on disk, and the machine only pays for the sparsity it uses.
+
+**What sets decode speed:** whether the active expert set fits in RAM. When it
+does (pick a quantization whose experts fit — that's what `--dtype auto` and the
+`fullspeed` profile aim for), decode is compute-bound and fast; when the set is
+larger than RAM, decode is bound by streaming the cold experts from disk no matter
+how fast the math is. Prefill scales with the batched expert-major path; a GPU
+accelerates whatever experts fit in VRAM.
 
 ## Getting it running
 
@@ -94,18 +117,24 @@ each on its own port so you can run them side by side):
 
 | profile | weights | what it does | when |
 |---|---|---|---|
-| **`fullspeed`** | int4 | 95% of RAM as expert cache + GPU offload (`AGA_GPU`) + aggressive prefetch | maximum tokens/sec |
-| **`balanced`** *(default)* | int4 | int4 experts, 90% RAM cache, GPU if present | best speed at int4 quality |
+| **`fullspeed`** | int2 (or mixed) | smallest experts → whole set resident in RAM, 95% cache | maximum tokens/sec (fits RAM) |
+| **`balanced`** *(default)* | int4 | int4 experts, 90% RAM cache, GPU offload if a CUDA build sees a GPU | best speed at int4 quality |
 | **`fullquality`** | bf16 | point at the bf16 checkpoint, no precision loss | maximum quality, slowest |
 
 ```bash
-# balanced (default) — int4 checkpoint
-./build/aga-serve --model models/inkling-int4 --profile balanced   --port 8080
-# fullspeed — same int4 checkpoint, all the throughput knobs on
-./build/aga-serve --model models/inkling-int4 --profile fullspeed  --port 8081
+# balanced (default) — int4 checkpoint (GPU-offloaded automatically on a CUDA build)
+agamemnon serve balanced   --port 8080
+# fullspeed — int2 (built on demand); fits RAM, so it's resident and compute-bound
+agamemnon serve fullspeed  --port 8081
 # fullquality — the original bf16 checkpoint
-./build/aga-serve --model /path/to/inkling    --profile fullquality --port 8082
+agamemnon serve fullquality --port 8082
 ```
+
+The launcher resolves the checkpoint from the profile (`fullspeed`→int2, else
+int4/bf16) and builds a missing quantized tier on demand. The right profile
+depends on your RAM: if the int4 expert set doesn't fit, `fullspeed` (int2) keeps
+the whole set resident (fast, lower precision) while `balanced` (int4) is higher
+quality but streams the overflow from disk.
 
 ### Interactive chat in the terminal
 
@@ -115,9 +144,9 @@ prefilled). It streams the reply live and prints prefill/decode timing and
 tokens/sec after every answer:
 
 ```bash
-./agamemnon chat --profile balanced        # model dir auto-resolved from the profile
+agamemnon chat balanced                    # positional profile; checkpoint auto-resolved
 # you> Spiegami la relatività in una frase
-# bot> …streamed reply…
+# Inkling> …streamed reply…
 # --- 14 prompt tok in 0.4s (35 tok/s prefill) | 88 gen tok in 41s (2.1 tok/s) | total 41s ---
 ```
 
@@ -156,16 +185,23 @@ counters so you can watch the hierarchy at work.
 ## GPU acceleration
 
 The engine is built for the small-VRAM / large-RAM case: experts stream from
-RAM/disk and the forward runs on the CPU. A GPU can still help via the modular
-**MoE offload seam** (`engine/cuda/moe_gpu.cu`, built with `-DAGA_CUDA=ON`): a
-VRAM-cached int4 expert store that offloads the expert FFN, sized from whatever
-`cudaMemGetInfo` reports so it scales from a 12 GB card to an 80 GB one.
+RAM/disk and the forward runs on the CPU. A GPU accelerates the expert FFN via the
+modular **MoE offload seam** (`engine/cuda/moe_gpu.cu`): a VRAM-cached int4 expert
+store sized from `cudaMemGetInfo`, so it scales from a 12 GB card to an 80 GB one.
+It de-interleaves the fused gate/up into dense VRAM on upload and keeps the hot
+experts cached (LRU) so their FFN runs on the GPU and only cold misses re-upload
+over PCIe.
 
-It is **opt-in and currently unvalidated** — enable it explicitly with
-`AGA_GPU=1`, never automatically, and note it does not yet handle the interleaved
-gate/up layout (those experts fall back to the CPU path). The `fullspeed` profile
-does **not** turn it on for you. The full device-resident CUDA *engine* is still
-being re-ported onto the native loader.
+Build it with `-DAGA_CUDA=ON` (needs `nvcc`). It then runs **automatically** when
+a GPU is present (`AGA_GPU=0` disables); it offloads **int4** experts and falls
+back to the CPU for int2/vq2 or any error. Validate once against the CPU path
+(same greedy output) before relying on it.
+
+Caveat on small cards: the offload speeds the experts that fit in VRAM. If the
+working set is far larger than VRAM (e.g. int4 on a 12 GB card), decode stays
+bound by streaming the cold experts — the GPU accelerates the hot set, it does
+not make a too-large working set fit. The full device-resident CUDA *engine* is
+still being re-ported onto the native loader.
 
 ## Status
 
@@ -201,8 +237,11 @@ The full tensor-level decode is in
 - **Zero external C++ dependencies.** The JSON parser, safetensors reader and
   HTTP server are all in-tree, so `setup.sh` really is self-contained.
 - **Tuning knobs:** `AGA_RAM_FRACT` (fraction of RAM for the expert cache),
+  `AGA_PREFETCH_THREADS` (background pread workers, 0 disables),
+  `AGA_PREFILL_CHUNK` (batched-prefill chunk size), `AGA_GPU=0` (disable the GPU
+  MoE offload), `AGA_NO_I8ACT` / `AGA_NO_SIMD` (fp32 / scalar dot for A/B),
   `AGA_EXPERT_CACHE` (explicit resident-slice count), `AGA_THREADS`,
-  `AGA_GPU=1` (opt-in MoE offload), `AGA_LOG_LEVEL=debug`.
+  `AGA_LOG_LEVEL=debug`.
 
 ## License
 

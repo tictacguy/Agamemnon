@@ -66,16 +66,20 @@ router picks top-k experts for this token
    over capacity?  ─▶ evict least-recently-used unpinned expert (MADV_DONTNEED + unmap)
 ```
 
-Capacity (resident expert count) auto-sizes from RAM (≈60%) unless you set
-`AGA_EXPERT_CACHE`. It is always kept larger than the experts touched in a single
-layer, so a layer can never evict an expert it is about to use.
+Capacity (resident expert count) auto-sizes from RAM (`AGA_RAM_FRACT`, ≈85%)
+unless you set `AGA_EXPERT_CACHE`. It is always kept larger than the experts
+touched in a single layer, so a layer can never evict an expert it is about to use.
 
-### Predictive prefetch
+### Background prefetch
 
-While the current token computes, a background thread warms experts the next step
-is likely to need. Expert selection is correlated across adjacent layers, so
-after routing layer *L* the manager prefetches the same expert ids for layer
-*L+1*. Prefetch is best-effort and never blocks compute.
+A `pread` thread pool (`AGA_PREFETCH_THREADS`, default 8) actively warms the
+experts a step is likely to need into the OS page cache — the previous token's
+per-layer picks, kicked at the start of each forward. Reading them on background
+threads gives the disk real queue depth and overlaps I/O with compute, instead of
+each math thread stalling on a synchronous 4 KB page fault. Within a MoE layer the
+routed experts' load is kicked the moment the router picks them, and the
+always-resident shared experts are computed while they stream in. Best-effort;
+never blocks correctness.
 
 ### Popularity & pinning
 
@@ -88,28 +92,36 @@ equivalent of keeping the working set warm.
 `Model::forward` is a standard pre-norm MoE transformer, fully parameterized by
 `model.json` (no architecture branching):
 
-1. token embedding lookup (dequantized row)
+1. token embedding lookup (dequantized row) + embedding norm
 2. per layer:
-   - RMSNorm → **attention** (GQA + RoPE, causal, streaming KV cache) → residual
-   - RMSNorm → **MoE** (router softmax → top-k → SwiGLU experts, optional shared
-     experts) *or* dense SwiGLU FFN for the first *k* dense layers → residual
-3. final RMSNorm → LM head → logits
+   - RMSNorm → **attention** (GQA, Inkling **relative** positional bias + log-scaling,
+     per-head QK-norm, short-conv on K/V, causal streaming KV cache) → attn short-conv
+     → residual
+   - RMSNorm → **MoE** (sigmoid router + selection bias → top-k, logsigmoid-softmax
+     combine, shared experts) *or* dense SwiGLU FFN for the first *k* dense layers →
+     MLP short-conv → residual
+3. final RMSNorm → LM head → logits (÷ µP width multiplier)
 
-Per-request state (KV cache, position, scratch) lives in `SequenceState`; the
-`Model` is read-only shared weights, so many sequences can decode against it.
+Prefill runs this **batched expert-major** (`forward_batch`): per-token attention,
+then the MoE computed one expert at a time across all the chunk's tokens that
+routed to it. Per-request state (KV cache, position, short-conv history, scratch)
+lives in `SequenceState`; the `Model` is read-only shared weights.
 
 ## Execution backends
 
-Kernels have one contract (`engine/include/aga/ops.hpp`) and two implementations:
+Kernels have one contract (`engine/include/aga/ops.hpp`):
 
-- **CPU** (`kernels/cpu/ops_cpu.cpp`) — reference, row-parallel via an in-tree
-  task-queue thread pool, with **fused dequant+dot** so a quantized expert is
-  consumed straight from its packed on-disk form.
-- **CUDA** (`engine/cuda/cuda_engine.cu`, `-DAGA_CUDA=ON`) — a full device-resident
-  forward: activations + KV cache on GPU, a fp16 VRAM expert LRU staged above the
-  RAM/SSD tiers, on-device dequant + fp16 GEMV/RMSNorm/RoPE/attention/SwiGLU.
-  Swapping the custom GEMV for cuBLAS/CUTLASS Tensor-Core GEMMs is a drop-in
-  optimization. Validate it against the CPU path with `aga-run --self-check`.
+- **CPU** (`kernels/cpu/ops_cpu.cpp`) — the serving path. Row-parallel via an
+  in-tree thread pool, with **fused dequant+dot** so a quantized expert is consumed
+  straight from its packed on-disk form. int4 experts use an **integer int8×int4
+  dot** (activation quantized to int8 once per projection; AVX2/VNNI).
+- **CUDA MoE offload** (`engine/cuda/moe_gpu.cu`, `-DAGA_CUDA=ON`) — a VRAM-cached
+  int4 expert store that offloads the expert FFN, registered behind the
+  `moe_backend` seam and automatic when a GPU is present (`AGA_GPU=0` disables).
+  It de-interleaves gate/up into dense VRAM on upload and keeps the hot experts
+  cached; validate against the CPU path (identical greedy output) before relying
+  on it. The full device-resident CUDA *engine* is still being re-ported onto the
+  native loader.
 
 Routing supports both **softmax** (Mixtral-style) and **sigmoid** gating with an
 aux-loss-free **selection bias** and **grouped top-k** (DeepSeek-V3-style), all
@@ -135,6 +147,7 @@ to change when they land.
 - Kernel parallelism: a process-global task-queue pool (`runtime/threadpool.cpp`).
   It is reentrant (nested `parallel_for` is safe) because the calling thread
   drains its own subtasks while waiting.
-- `ExpertManager` is mutex-guarded; the prefetch thread is a separate consumer.
+- `ExpertManager` is mutex-guarded; a separate `pread` prefetch thread pool
+  consumes a queue of expert-warm jobs, decoupled from the compute threads.
 - The server serializes decode steps with one inference mutex (the CPU pool is
   process-global). Continuous batching is a roadmap item.

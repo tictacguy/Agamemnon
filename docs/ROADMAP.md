@@ -113,9 +113,12 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
 - [x] **GPU MoE offload handles the interleaved layout** (`engine/cuda/moe_gpu.cu`):
       `upload_mat` de-interleaves gate/up (and scales/zeros) into dense VRAM via a
       strided `cudaMemcpy2D`, so the VRAM-cached int4 expert store now works on
-      Inkling's fused weights. Opt-in `AGA_GPU=1` (needs `-DAGA_CUDA=ON`); validate
-      against the CPU path before relying on it. Hot experts stay VRAM-cached (LRU),
-      so their FFN runs on the GPU and only cold misses re-upload over PCIe.
+      Inkling's fused weights. Automatic when built `-DAGA_CUDA=ON` and a GPU is
+      present (`AGA_GPU=0` disables); validated GPU==CPU. Hot experts stay
+      VRAM-cached (LRU), so their FFN runs on the GPU and only cold misses re-upload
+      over PCIe. Helps int4 (int2/vq2 fall back to CPU); on a small-VRAM card the
+      resident set is the limit — it accelerates the hot experts, not a working set
+      that won't fit.
 - [x] **Interactive chat REPL** (`agamemnon chat` / `aga-run --chat`): keeps the
       KV cache across turns, streams the reply, prints per-turn timing/throughput.
 - [x] **Serving profiles** (`--profile fullspeed|balanced|fullquality`) tuning the
@@ -127,7 +130,8 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
 - [x] **Modular GPU offload** of the expert FFN (`engine/cuda/moe_gpu.cu`): a
       VRAM-cached int4 expert store sized from `cudaMemGetInfo` — GPU-agnostic,
       scales from a 12 GB card to an 80 GB one. Registers behind the `moe_backend`
-      seam; opt-in with `AGA_GPU=1`; CPU fallback on any miss/error.
+      seam; automatic on a CUDA build with a GPU (`AGA_GPU=0` disables), interleave-
+      aware upload, CPU fallback on any miss/error. (See the compute section above.)
 
 ## V3 — Expert paging & throughput
 

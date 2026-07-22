@@ -80,8 +80,8 @@ std::vector<std::string> ResourcePlan::report() const {
   out.push_back(b);
   if (total_vram > 0) {
     std::snprintf(b, sizeof(b),
-                  "  GPU present (%s VRAM): build -DAGA_CUDA=ON and run with AGA_GPU=1 to "
-                  "offload the expert FFN (VRAM-cached, scales with the card).",
+                  "  GPU present (%s VRAM): with a -DAGA_CUDA=ON build the expert FFN is "
+                  "offloaded automatically (VRAM-cached int4, scales with the card; AGA_GPU=0 to disable).",
                   human(total_vram).c_str());
     out.push_back(b);
   }

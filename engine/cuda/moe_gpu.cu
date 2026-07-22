@@ -108,7 +108,9 @@ class GpuMoe {
 
  private:
   void init() {
-    if (std::getenv("AGA_GPU") == nullptr) return;  // opt-in
+    // Automatic when built with CUDA and a GPU is present; AGA_GPU=0 disables it.
+    if (const char* g = std::getenv("AGA_GPU"))
+      if (g[0] == '0' || g[0] == 'n' || g[0] == 'N' || g[0] == 'f' || g[0] == 'F') return;
     int cnt = 0;
     if (!cuda_ok(cudaGetDeviceCount(&cnt)) || cnt == 0) return;
     cudaSetDevice(0);
