@@ -68,6 +68,23 @@ void moe_experts(const WeightRef* gate, const WeightRef* up, const WeightRef* do
                  const float* weights, int n, const float* x, float* out,
                  int64_t inter, int64_t hidden, float* h_scratch, float* out_scratch);
 
+// Expert-major batched FFN (prefill): accumulate one int4 expert's weighted
+// SwiGLU FFN over the `nt` tokens listed in tok[] into out[tok[p]][hidden]. Each
+// weight row is loaded once and dotted against all the bucket's tokens (L2
+// reuse), amortizing per-token weight traffic across the batch. xq_all/gsum_all/
+// xscale_all are the whole batch's int8-quantized MoE inputs (hidden dim, ng_g
+// groups); tok[] indexes into them and into out_all[]. w[p] is token tok[p]'s
+// combining weight. Scratch: h_buf[nt*inter], hq_buf[nt*inter],
+// hgsum_buf[nt*ceil(inter/gs)], hxs_buf[nt].
+void expert_ffn_batch_i4(const WeightRef& gate, const WeightRef& up, const WeightRef& down,
+                         const int8_t* xq_all, const int32_t* gsum_all, const float* xscale_all,
+                         int64_t ng_g, const int* tok, const float* w, int nt,
+                         float* const* out_all, int64_t inter, int64_t hidden,
+                         float* h_buf, int8_t* hq_buf, int32_t* hgsum_buf, float* hxs_buf);
+
+// Quantize a vector to int8 (per-vector absmax) + per-group sums. Returns scale.
+float quantize_activation_i8_pub(const float* x, int64_t cols, int gs, int8_t* xq, int32_t* gsum);
+
 // Rotary position embedding applied in place to a [n_heads, head_dim] block for
 // one token at absolute position `pos`. Uses the standard rotate-half layout.
 void rope_apply(float* vec, int64_t n_heads, int64_t head_dim, int64_t pos, double theta);

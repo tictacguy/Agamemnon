@@ -621,6 +621,43 @@ void moe_experts(const WeightRef* gate, const WeightRef* up, const WeightRef* do
   }
 }
 
+float quantize_activation_i8_pub(const float* x, int64_t cols, int gs, int8_t* xq, int32_t* gsum) {
+  return quantize_activation_i8(x, cols, gs, xq, gsum);
+}
+
+void expert_ffn_batch_i4(const WeightRef& gate, const WeightRef& up, const WeightRef& down,
+                         const int8_t* xq_all, const int32_t* gsum_all, const float* xscale_all,
+                         int64_t ng_g, const int* tok, const float* w, int nt,
+                         float* const* out_all, int64_t inter, int64_t hidden,
+                         float* h_buf, int8_t* hq_buf, int32_t* hgsum_buf, float* hxs_buf) {
+  // gate/up: weight row loaded once, reused across all nt bucket tokens (L2 reuse).
+  parallel_for(static_cast<size_t>(inter), [&](size_t rb, size_t re) {
+    for (size_t r = rb; r < re; ++r) {
+      for (int p = 0; p < nt; ++p) {
+        const int8_t* xqt = xq_all + static_cast<size_t>(tok[p]) * hidden;
+        const int32_t* gst = gsum_all + static_cast<size_t>(tok[p]) * ng_g;
+        const float g = i4_dot_i8(gate, static_cast<int64_t>(r), xqt, gst, xscale_all[tok[p]]);
+        const float u = i4_dot_i8(up, static_cast<int64_t>(r), xqt, gst, xscale_all[tok[p]]);
+        h_buf[static_cast<size_t>(p) * inter + r] = silu(g) * u * w[p];  // router weight folded
+      }
+    }
+  });
+  const int gs_d = down.group_size > 0 ? down.group_size : static_cast<int>(inter);
+  const int64_t ng_d = (inter + gs_d - 1) / gs_d;
+  for (int p = 0; p < nt; ++p)
+    hxs_buf[p] = quantize_activation_i8(h_buf + static_cast<size_t>(p) * inter, inter, gs_d,
+                                        hq_buf + static_cast<size_t>(p) * inter,
+                                        hgsum_buf + static_cast<size_t>(p) * ng_d);
+  // down: weight row loaded once, accumulated into each bucket token's output.
+  parallel_for(static_cast<size_t>(hidden), [&](size_t jb, size_t je) {
+    for (size_t j = jb; j < je; ++j)
+      for (int p = 0; p < nt; ++p)
+        out_all[tok[p]][j] += i4_dot_i8(down, static_cast<int64_t>(j),
+                                        hq_buf + static_cast<size_t>(p) * inter,
+                                        hgsum_buf + static_cast<size_t>(p) * ng_d, hxs_buf[p]);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // RoPE
 // ---------------------------------------------------------------------------

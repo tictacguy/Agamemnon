@@ -102,10 +102,12 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
       correlations a scalar 2-bit grid can't (measured: 47%→17% recon on correlated
       weights). Fast LUT decode at runtime; brute-force quantize is slow at scale
       (experimental — `--dtype auto` never picks it).
-- [ ] **Expert-major batched prefill** (CSR bucketing): read each weight row once
-      per token batch instead of once per token — needs a batched multi-token
-      forward path (attention + MoE); the single remaining big lever, deferred
-      pending that infrastructure + on-hardware validation.
+- [x] **Expert-major batched prefill** (`forward_batch` + `moe_batch`): the prompt
+      is prefilled in chunks (`AGA_PREFILL_CHUNK`, default 64); attention runs per
+      token (sequence-ordered KV + short-conv), the MoE is computed expert-major —
+      each expert's weight rows are read once and reused across all the chunk's
+      tokens that routed to it. int4-only (falls back to per-token otherwise);
+      verified bit-identical to sequential prefill. Speeds prefill (not decode).
 - [x] **Interactive chat REPL** (`agamemnon chat` / `aga-run --chat`): keeps the
       KV cache across turns, streams the reply, prints per-turn timing/throughput.
 - [x] **Serving profiles** (`--profile fullspeed|balanced|fullquality`) tuning the

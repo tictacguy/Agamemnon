@@ -58,6 +58,11 @@ class Model {
   const SafeTensors& tensors() const { return st_; }
 
   void forward(SequenceState& seq, int64_t token, float* logits);
+  // Prefill a batch of tokens through the whole model layer-by-layer, with the
+  // MoE computed expert-major (each expert's weights read once for all the
+  // batch's tokens that route to it). Falls back to per-token forward if the
+  // experts are not plain int4. Logits written only for the last token.
+  void forward_batch(SequenceState& seq, const int* tokens, int n, float* last_logits);
   void set_prefetch_enabled(bool on) { prefetch_enabled_ = on; }
 
   // Importance-matrix calibration: accumulate per-layer sum(x^2) over the expert
@@ -71,6 +76,8 @@ class Model {
   Model() = default;
   void attention(SequenceState& seq, int64_t layer, const float* h_norm, float* out);
   void moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, float* out);
+  void moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
+                 float* const* out, int n);
   void dense_ffn(int64_t layer, const float* h_norm, float* out);
 
   WeightRef stw(const std::string& name) const;        // required tensor -> WeightRef

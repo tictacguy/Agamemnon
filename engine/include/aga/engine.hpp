@@ -36,6 +36,13 @@ class InferenceEngine {
   // set the conversation keeps reusing. No-op on backends without paging.
   virtual void pin_hot_experts(size_t /*n*/) {}
 
+  // Prefill a batch of tokens at once (expert-major MoE: each weight row is read
+  // once and reused across all the batch's tokens routed to that expert). Writes
+  // logits only for the last token. Default: fall back to a per-token loop.
+  virtual void forward_batch(const int* tokens, int n, float* last_logits) {
+    for (int i = 0; i < n; ++i) forward(tokens[i], i + 1 == n ? last_logits : nullptr);
+  }
+
   // Dump per-expert selection counts (for the mixed-precision calibrator).
   virtual void dump_expert_frequencies(const std::string& /*path*/) {}
 

@@ -589,4 +589,183 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
   seq.pos_++;
 }
 
+// ---------------------------------------------------------------------------
+// Batched MoE (prefill): route every token, bucket by expert, then run each
+// expert once over all the batch tokens that picked it (weights reused across
+// the bucket). int4 experts only; the caller guarantees that.
+// ---------------------------------------------------------------------------
+void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
+                      float* const* out, int n) {
+  const ModelConfig& cfg = cfg_;
+  const int64_t n_exp = cfg.n_routed_experts, k = cfg.n_active_experts, n_shared = cfg.n_shared_experts;
+  const int64_t hidden = cfg.hidden_size, inter = cfg.moe_intermediate;
+  for (int t = 0; t < n; ++t) std::fill(out[t], out[t] + hidden, 0.0f);
+
+  // int8-quantize every token's MoE input once (shared across all experts).
+  const int gs_g = st_.expert_group_size() > 0 ? st_.expert_group_size() : (int)hidden;
+  const int64_t ng_g = (hidden + gs_g - 1) / gs_g;
+  std::vector<int8_t> xq((size_t)n * hidden);
+  std::vector<int32_t> gsum((size_t)n * ng_g);
+  std::vector<float> xscale(n);
+  for (int t = 0; t < n; ++t)
+    xscale[t] = quantize_activation_i8_pub(mn[t], hidden, gs_g, xq.data() + (size_t)t * hidden,
+                                           gsum.data() + (size_t)t * ng_g);
+
+  // Router (same math as moe_layer), per token, into per-expert buckets.
+  auto logsig = [](float x) { return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x)); };
+  float gscale = 1.0f;
+  { std::string gsn = layer_name(layer, "mlp.gate.global_scale");
+    if (cfg.use_global_scale && st_.has(gsn)) dequant_row(stw(gsn), 0, &gscale); }
+  std::vector<float> bias;
+  { std::string bn = layer_name(layer, "mlp.gate.bias");
+    if (cfg.router_has_bias && st_.has(bn)) dequant_1d(stw(bn), bias); }
+  WeightRef gate_w = stw(layer_name(layer, "mlp.gate.weight"));
+
+  std::vector<std::vector<int>> tok_of(n_exp);
+  std::vector<std::vector<float>> w_of(n_exp);
+  std::vector<std::vector<float>> shared_w(n_shared, std::vector<float>(n, 0.0f));
+  std::vector<float> logits(n_exp + n_shared), sel(n_exp);
+  std::vector<int64_t> idx(n_exp);
+  for (int t = 0; t < n; ++t) {
+    linear(gate_w, mn[t], logits.data());
+    for (int64_t e = 0; e < n_exp; ++e) {
+      sel[e] = 1.0f / (1.0f + std::exp(-logits[e]));
+      if (e < (int64_t)bias.size()) sel[e] += bias[e];
+    }
+    for (int64_t i = 0; i < n_exp; ++i) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                      [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
+    const int64_t kt = k + n_shared;
+    std::vector<float> lp;
+    lp.reserve(kt);
+    for (int64_t i = 0; i < k; ++i) lp.push_back(logsig(logits[idx[i]]));
+    for (int64_t j = 0; j < n_shared; ++j) lp.push_back(logsig(logits[n_exp + j]));
+    float mx = *std::max_element(lp.begin(), lp.end());
+    double Z = 0.0; for (float v : lp) Z += std::exp(v - mx);
+    const float sc = (float)cfg.routed_scaling * gscale;
+    for (int64_t i = 0; i < k; ++i) {
+      tok_of[idx[i]].push_back(t);
+      w_of[idx[i]].push_back((float)(std::exp(lp[i] - mx) / Z) * sc);
+    }
+    for (int64_t j = 0; j < n_shared; ++j)
+      shared_w[j][t] = (float)(std::exp(lp[k + j] - mx) / Z) * sc;
+    if (t == n - 1) seq.route_hist_[layer].assign(idx.begin(), idx.begin() + k);
+  }
+
+  // Kernel scratch (sized to the whole batch; buckets are <= n).
+  const int gs_d = st_.expert_group_size() > 0 ? st_.expert_group_size() : (int)inter;
+  const int64_t ng_d = (inter + gs_d - 1) / gs_d;
+  std::vector<float> h_buf((size_t)n * inter), hxs(n);
+  std::vector<int8_t> hq((size_t)n * inter);
+  std::vector<int32_t> hgsum((size_t)n * ng_d);
+
+  // Routed experts: each acquired + computed once over its bucket.
+  for (int64_t e = 0; e < n_exp; ++e) {
+    if (tok_of[e].empty()) continue;
+    ExpertHandle h = experts_->acquire(layer, e);
+    if (!h.valid()) throw std::runtime_error("expert acquire failed");
+    expert_ffn_batch_i4(h.gate, h.up, h.down, xq.data(), gsum.data(), xscale.data(), ng_g,
+                        tok_of[e].data(), w_of[e].data(), (int)tok_of[e].size(), out, inter, hidden,
+                        h_buf.data(), hq.data(), hgsum.data(), hxs.data());
+  }
+  // Shared experts: active for every token in the batch.
+  std::string sw13n = layer_name(layer, "mlp.shared_experts.shared_w13_weight");
+  std::string sw2n = layer_name(layer, "mlp.shared_experts.shared_w2_weight");
+  if (n_shared > 0 && st_.has(sw13n) && st_.has(sw2n)) {
+    std::vector<int> alltok(n); for (int t = 0; t < n; ++t) alltok[t] = t;
+    for (int64_t j = 0; j < n_shared; ++j) {
+      ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, inter, hidden, /*interleaved=*/true);
+      if (!sh.valid()) break;
+      expert_ffn_batch_i4(sh.gate, sh.up, sh.down, xq.data(), gsum.data(), xscale.data(), ng_g,
+                          alltok.data(), shared_w[j].data(), n, out, inter, hidden,
+                          h_buf.data(), hq.data(), hgsum.data(), hxs.data());
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Batched prefill: process n tokens layer-by-layer. Attention runs per token
+// (KV cache + short-conv state stay in sequence order, exactly as the per-token
+// forward), while the MoE is computed expert-major (moe_batch). Falls back to
+// the per-token forward if the experts are not plain int4.
+// ---------------------------------------------------------------------------
+void Model::forward_batch(SequenceState& seq, const int* tokens, int n, float* last_logits) {
+  const ModelConfig& cfg = cfg_;
+  if (n <= 1 || st_.expert_quant_dtype() != DType::I4) {
+    for (int i = 0; i < n; ++i) forward(seq, tokens[i], i + 1 == n ? last_logits : nullptr);
+    return;
+  }
+  const int64_t hidden = cfg.hidden_size;
+  const int64_t base = seq.pos_;
+  if (base + n > seq.max_ctx_) throw std::runtime_error("exceeded max context");
+
+  std::vector<std::vector<float>> X(n, std::vector<float>(hidden));
+  {
+    std::vector<float> w; const bool en = cfg.use_embed_norm && st_.has(embed_norm_name_);
+    if (en) dequant_norm(stw(embed_norm_name_), w);
+    for (int t = 0; t < n; ++t) {
+      dequant_row(stw(embed_name_), tokens[t], X[t].data());
+      if (en) rmsnorm(X[t].data(), X[t].data(), w.data(), hidden, cfg.rms_norm_eps);
+    }
+  }
+  std::vector<float> anorm(hidden), mnorm(hidden), ctmp(hidden);
+  const int sK = (int)cfg.sconv_kernel;
+  std::vector<std::vector<float>> MN(n, std::vector<float>(hidden)), MO(n, std::vector<float>(hidden));
+  std::vector<const float*> mnp(n); std::vector<float*> mop(n);
+
+  for (int64_t l = 0; l < cfg.n_layers; ++l) {
+    dequant_norm(stw(layer_name(l, "attn_norm.weight")), anorm);
+    dequant_norm(stw(layer_name(l, "mlp_norm.weight")), mnorm);
+    const bool asc = cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "attn_sconv.weight"));
+    const bool msc = cfg.use_sconv && !g_no_sconv && sK > 1 && st_.has(layer_name(l, "mlp_sconv.weight"));
+
+    for (int t = 0; t < n; ++t) {  // attention per token (sequence-ordered state)
+      seq.pos_ = base + t;
+      rmsnorm(seq.xb_.data(), X[t].data(), anorm.data(), hidden, cfg.rms_norm_eps);
+      attention(seq, l, seq.xb_.data(), seq.xb2_.data());
+      if (asc) {
+        sconv_apply(seq.conv_attn_[l], sK, hidden, stw(layer_name(l, "attn_sconv.weight")),
+                    seq.xb2_.data(), ctmp.data());
+        std::copy(ctmp.begin(), ctmp.end(), seq.xb2_.begin());
+      }
+      add_inplace(X[t].data(), seq.xb2_.data(), hidden);
+    }
+
+    if (cfg.layer_is_moe(l)) {
+      for (int t = 0; t < n; ++t) {
+        rmsnorm(MN[t].data(), X[t].data(), mnorm.data(), hidden, cfg.rms_norm_eps);
+        mnp[t] = MN[t].data(); mop[t] = MO[t].data();
+      }
+      moe_batch(seq, l, mnp.data(), mop.data(), n);
+      for (int t = 0; t < n; ++t) {
+        if (msc) {
+          sconv_apply(seq.conv_mlp_[l], sK, hidden, stw(layer_name(l, "mlp_sconv.weight")),
+                      MO[t].data(), ctmp.data());
+          std::copy(ctmp.begin(), ctmp.end(), MO[t].begin());
+        }
+        add_inplace(X[t].data(), MO[t].data(), hidden);
+      }
+    } else {
+      for (int t = 0; t < n; ++t) {
+        rmsnorm(seq.xb_.data(), X[t].data(), mnorm.data(), hidden, cfg.rms_norm_eps);
+        dense_ffn(l, seq.xb_.data(), seq.moe_.data());
+        if (msc) {
+          sconv_apply(seq.conv_mlp_[l], sK, hidden, stw(layer_name(l, "mlp_sconv.weight")),
+                      seq.moe_.data(), ctmp.data());
+          std::copy(ctmp.begin(), ctmp.end(), seq.moe_.begin());
+        }
+        add_inplace(X[t].data(), seq.moe_.data(), hidden);
+      }
+    }
+  }
+  seq.pos_ = base + n;
+
+  if (last_logits) {
+    std::vector<float> fnw; dequant_norm(stw(final_norm_name_), fnw);
+    rmsnorm(seq.xb_.data(), X[n - 1].data(), fnw.data(), hidden, cfg.rms_norm_eps);
+    linear(stw(lm_head_name_), seq.xb_.data(), last_logits);
+    if (cfg.logits_mup > 1.0) scale_inplace(last_logits, 1.0f / (float)cfg.logits_mup, cfg.vocab_size);
+  }
+}
+
 }  // namespace aga

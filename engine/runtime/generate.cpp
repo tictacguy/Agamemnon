@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 
 #include "aga/log.hpp"
 
@@ -29,11 +30,18 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
   const size_t N = prompt_ids.size();
   AGA_INFO("prefill: %zu prompt tokens", N);
   auto t0 = clock::now();
-  for (size_t i = 0; i < N; ++i) {
+  // Batched prefill: process the prompt in chunks, computing each chunk's MoE
+  // expert-major (each expert's weights read once for all the chunk's tokens
+  // that route to it). Chunk size bounds the batch scratch. The engine falls
+  // back to per-token internally when the batched path doesn't apply.
+  size_t chunk = 64;
+  if (const char* c = std::getenv("AGA_PREFILL_CHUNK")) { long v = std::atol(c); if (v > 0) chunk = (size_t)v; }
+  for (size_t i = 0; i < N; i += chunk) {
+    const size_t m = std::min(chunk, N - i);
     auto tt = clock::now();
-    engine.forward(prompt_ids[i], (i + 1 == N) ? logits.data() : nullptr);
+    engine.forward_batch(&prompt_ids[i], (int)m, (i + m == N) ? logits.data() : nullptr);
     double dt = std::chrono::duration<double>(clock::now() - tt).count();
-    AGA_INFO("prefill %zu/%zu (%.2fs/tok)", i + 1, N, dt);
+    AGA_INFO("prefill %zu/%zu (%.2fs/tok, batch=%zu)", i + m, N, dt / m, m);
   }
   AGA_INFO("prefill done in %.1fs; generating...",
            std::chrono::duration<double>(clock::now() - t0).count());

@@ -26,6 +26,10 @@ class CpuEngine : public InferenceEngine {
     if (!seq_) reset(model_->config().max_seq_len);
     model_->forward(*seq_, token, logits);
   }
+  void forward_batch(const int* tokens, int n, float* last_logits) override {
+    if (!seq_) reset(model_->config().max_seq_len);
+    model_->forward_batch(*seq_, tokens, n, last_logits);
+  }
   int64_t position() const override { return seq_ ? seq_->position() : 0; }
   int64_t max_context() const override { return seq_ ? seq_->max_context() : 0; }
   ExpertManagerStats expert_stats() const override { return model_->experts().stats(); }
