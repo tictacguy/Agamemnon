@@ -49,6 +49,9 @@ class CpuEngine : public InferenceEngine {
   std::vector<std::vector<uint32_t>> expert_heat() const override {
     return model_->experts().heat_grid();
   }
+  void set_active_reduction(int64_t topk, double topp) override {
+    model_->set_active_reduction(topk, topp);
+  }
   void enable_imatrix() override { model_->enable_imatrix(); }
   void dump_imatrix(const std::string& path) override { model_->dump_imatrix(path); }
 

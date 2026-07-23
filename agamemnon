@@ -248,6 +248,11 @@ parse_common() {
     esac
   done
   [ -n "$MODEL" ] || MODEL="$(resolve_model "$PROFILE")"
+  # Apply a saved autotune (active-expert sizing for the throughput target) unless
+  # the user set the knobs explicitly. `agamemnon autotune` writes $ROOT/.aga-tune.
+  if [ -f "$ROOT/.aga-tune" ] && [ -z "${AGA_TOPK:-}" ] && [ -z "${AGA_TOPP:-}" ]; then
+    set -a; . "$ROOT/.aga-tune"; set +a
+  fi
 }
 
 # Symlink `agamemnon` onto PATH so `agamemnon chat fullspeed` works from anywhere.
@@ -279,6 +284,16 @@ case "$cmd" in
     ensure_built; parse_common "$@"
     echo "agamemnon: evaluate profile=$PROFILE  model=$MODEL" >&2
     exec "$RUN" --model "$MODEL" --profile "$PROFILE" --evaluate ${REST[@]+"${REST[@]}"}
+    ;;
+  autotune|tune)
+    ensure_built; parse_common "$@"
+    TGT=5
+    set -- ${REST[@]+"${REST[@]}"}
+    while [ $# -gt 0 ]; do case "$1" in --target) TGT="$2"; shift 2 ;; *) shift ;; esac; done
+    echo "agamemnon: autotune target=$TGT tok/s  model=$MODEL" >&2
+    # Measure from full precision (ignore any prior saved tune during the sweep).
+    AGA_TOPK="" AGA_TOPP="" exec "$RUN" --model "$MODEL" --profile "$PROFILE" \
+      --autotune --target "$TGT" --tune-out "$ROOT/.aga-tune"
     ;;
   inspect|viz|heatmap)
     # Visualize MoE expert routing: run a prompt collecting per-expert usage,
@@ -334,6 +349,9 @@ agamemnon — run Inkling locally
   agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
   agamemnon evaluate [PROFILE] [--max-tokens N]   benchmark on your hardware:
                   perplexity + prefill/decode tok/s + latency + I/O scorecard.
+  agamemnon autotune [PROFILE] [--target N]   size experts/token to hit N tok/s
+                  on your box (default 5), keeping the most precision; saved and
+                  applied automatically by chat/serve.
   agamemnon inspect [PROFILE] [--prompt T] [--heatmap] [--net] [--layer L]
                   visualize the model: neural-network map (themed) + per-layer
                   activity + hottest experts; --heatmap adds the full grid,

@@ -119,6 +119,16 @@ alternative to aggressive quantization. Which wins is workload-dependent:
 **measure both with `agamemnon evaluate`** (it reports perplexity and tok/s). Set
 to the trained value or unset for no change.
 
+**Dynamic active-expert sizing (`agamemnon autotune`).** You don't have to guess
+the knob: `agamemnon autotune --target 5` measures decode on *your* box at full
+and half experts, fits the (I/O-bound) time ≈ a + b·(experts/token) line, and
+picks the **largest** expert count that still hits your target tok/s — losing the
+least precision (it only drops the lowest-gate-weight experts). It writes the
+result to `.aga-tune`, which `chat`/`serve` then apply automatically. `setup.sh`
+runs it once. If the target is unreachable by expert count alone (e.g. int4 far
+over RAM), it says so and points you to `build int4-fse` / a smaller quant rather
+than silently gutting quality. `--target` sets the goal (default 5 tok/s).
+
 **What sets decode speed:** whether the active expert set fits in RAM. When it
 does (pick a quantization whose experts fit — that's what `--dtype auto` and the
 `fullspeed` profile aim for), decode is compute-bound and fast; when the set is

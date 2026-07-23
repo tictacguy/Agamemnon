@@ -167,6 +167,7 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
         ]),
         ("BENCHMARK & VISUALIZE", [
             (f"agamemnon evaluate {rec} [--max-tokens N]", "perplexity + tok/s + latency + I/O scorecard"),
+            (f"agamemnon autotune {rec} [--target N]", "size experts/token to hit N tok/s (default 5), saved"),
             (f"agamemnon inspect {rec} [--heatmap|--net|--layer L]", "neural-net map + experts heatmap in the terminal"),
         ]),
         ("BUILD CHECKPOINTS  (one-time each, from the bf16 source; add --d to detach)", [

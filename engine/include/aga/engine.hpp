@@ -66,6 +66,10 @@ class InferenceEngine {
   // Live per-(layer,expert) heat grid for the terminal heatmap (chat --watch).
   virtual std::vector<std::vector<uint32_t>> expert_heat() const { return {}; }
 
+  // Override active-expert reduction at runtime (used by `--autotune` to sweep
+  // experts/token). topk>0 caps; topp in (0,1) adaptive; (0,0) = trained k.
+  virtual void set_active_reduction(int64_t /*topk*/, double /*topp*/) {}
+
   // Importance-matrix calibration (activation-aware quantization).
   virtual void enable_imatrix() {}
   virtual void dump_imatrix(const std::string& /*path*/) {}

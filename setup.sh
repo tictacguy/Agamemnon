@@ -42,8 +42,13 @@ EOF
       exit 0 ;;
     --yes|-y) YES=1 ;;
     --skip-build) DO_BUILD=0 ;;
+    --no-tune) NO_TUNE=1 ;;
+    --tune) FORCE_TUNE=1 ;;
   esac
 done
+NO_TUNE="${NO_TUNE:-${AGA_NO_TUNE:-0}}"
+FORCE_TUNE="${FORCE_TUNE:-0}"
+TARGET_TOKS="${AGA_TARGET_TOKS:-5}"
 
 # UI venv (rich + rich-pixels for the hero image / styled cards); degrades to
 # plain text if the packages can't be installed (offline, etc.).
@@ -150,6 +155,19 @@ if [ -n "$SRC" ]; then ui ok "bf16 checkpoint: $SRC"; HAVE_MODEL=1; fi
 if ls -d "$ROOT"/models/inkling*/config.json >/dev/null 2>&1; then HAVE_MODEL=1; fi
 [ "$HAVE_MODEL" = 1 ] || ui warn "no checkpoint found — set AGA_SRC=/path/to/inkling to build/run"
 "$AGA" models 2>&1 | while read -r l; do ui note "$l"; done || true
+
+# Size the active experts/token for the throughput target on THIS box (once).
+# Decode is I/O-bound, so fewer experts = less streamed = faster; autotune keeps
+# the most experts that still hit the target (least precision lost) and saves the
+# setting so chat/serve apply it. One-time (skips if already tuned); --tune forces
+# a re-run, --no-tune / AGA_NO_TUNE=1 skips, AGA_TARGET_TOKS sets the target.
+if [ "$HAVE_MODEL" = 1 ] && [ "$NO_TUNE" != 1 ] && { [ ! -f "$ROOT/.aga-tune" ] || [ "$FORCE_TUNE" = 1 ]; }; then
+  ui step "tune" "Sizing active experts for ${TARGET_TOKS} tok/s"
+  ui note "measuring your hardware (one-time; a couple of minutes on large models — --no-tune to skip)"
+  "$AGA" autotune --target "$TARGET_TOKS" 2>&1 | while read -r l; do ui note "$l"; done || true
+elif [ "$HAVE_MODEL" = 1 ] && [ -f "$ROOT/.aga-tune" ]; then
+  ui ok "active-expert sizing already tuned (.aga-tune) — re-run: agamemnon autotune"
+fi
 
 # ==========================================================================
 #  Command cheat-sheet — you drive it from here.

@@ -74,6 +74,10 @@ class Model {
   // drafted continuation in one expert-major pass.
   void forward_batch_all(SequenceState& seq, const int* tokens, int n, float* all_logits);
   void set_prefetch_enabled(bool on) { prefetch_enabled_ = on; }
+  // Override the active-expert reduction at runtime (autotune sweeps this):
+  // topk>0 caps experts/token; topp in (0,1) is the adaptive gate-mass variant;
+  // (0,0) restores the trained top-k. Same effect as AGA_TOPK / AGA_TOPP.
+  void set_active_reduction(int64_t topk, double topp);
 
   // Importance-matrix calibration: accumulate per-layer sum(x^2) over the expert
   // FFN input (post mlp_norm) across tokens. The quantizer weights its codebook

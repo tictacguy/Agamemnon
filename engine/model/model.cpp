@@ -66,6 +66,12 @@ static int64_t effective_topk(int64_t k, const std::function<float(int64_t)>& lo
   return k;
 }
 
+void Model::set_active_reduction(int64_t topk, double topp) {
+  g_topk = topk > 0 ? topk : 0;
+  g_topp = (topp > 0.0 && topp < 1.0) ? topp : 0.0;
+  g_topk_on = (g_topk > 0 || g_topp > 0.0);
+}
+
 // Activation dump for cross-checking against a reference implementation.
 static void dump_vec(const char* tag, const float* v, int64_t n) {
   double s = 0, s2 = 0;

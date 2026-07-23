@@ -312,6 +312,124 @@ static int evaluate(InferenceEngine& engine, const Tokenizer& tok,
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// autotune — pick the number of active experts/token that hits a throughput
+// target on THIS hardware, losing the least precision. Decode is I/O-bound, so
+// time/token ≈ a + b·(experts/token): measure at full-k and half-k, fit the
+// line, solve for the target, and keep the LARGEST expert count that reaches it
+// (dropping only the lowest-gate-weight experts). Writes AGA_TOPK to `tune_out`
+// so `agamemnon chat/serve` apply it automatically.
+// ---------------------------------------------------------------------------
+static int autotune(InferenceEngine& engine, const Tokenizer& tok,
+                    double target, const std::string& tune_out) {
+  using clock = std::chrono::steady_clock;
+  const ModelConfig& cfg = engine.config();
+  const int64_t k = cfg.n_active_experts;
+  if (k <= 1) {
+    std::fprintf(stderr, "[autotune] model runs %lld expert(s)/token — nothing to size.\n", (long long)k);
+    return 0;
+  }
+
+  static const char* P = "The quick brown fox explains, step by step, how a mixture-of-experts "
+                         "transformer routes each token to a handful of experts and why that helps.";
+  std::vector<int> ids = tok.encode(P, /*add_bos=*/true);
+  if ((int)ids.size() > 32) ids.resize(32);
+  const int64_t ctx = std::min<int64_t>(cfg.max_seq_len, (int64_t)ids.size() + 80);
+
+  std::vector<float> logits(cfg.vocab_size);
+  auto argmax = [&]() { int b = 0; for (int v = 1; v < cfg.vocab_size; ++v) if (logits[v] > logits[b]) b = v; return b; };
+  auto decode_median_ms = [&](int64_t keff, int M) -> double {
+    engine.set_active_reduction(keff, 0.0);
+    std::vector<double> ms;
+    for (int i = 0; i < M && engine.position() < engine.max_context() - 1; ++i) {
+      int nx = argmax();
+      auto t0 = clock::now();
+      engine.forward(nx, logits.data());
+      ms.push_back(std::chrono::duration<double>(clock::now() - t0).count() * 1e3);
+    }
+    if (ms.empty()) return 0.0;
+    std::sort(ms.begin(), ms.end());
+    return ms[ms.size() / 2];  // median: robust to a cold outlier
+  };
+
+  std::fprintf(stderr, "[autotune] target %.1f tok/s — prefilling %zu tokens + warming up "
+               "(one-time; can take a couple of minutes on large models)...\n", target, ids.size());
+  engine.reset(ctx);
+  for (size_t i = 0; i < ids.size(); ++i)
+    engine.forward(ids[i], (i + 1 == ids.size()) ? logits.data() : nullptr);
+  engine.set_active_reduction(k, 0.0);
+  for (int i = 0; i < 3 && engine.position() < engine.max_context() - 1; ++i) { int nx = argmax(); engine.forward(nx, logits.data()); }
+
+  const int M = 6;
+  std::fprintf(stderr, "[autotune] measuring %lld experts/token...\n", (long long)k);
+  const double tA = decode_median_ms(k, M);
+  const int64_t kB = std::max<int64_t>(1, k / 2);
+  std::fprintf(stderr, "[autotune] measuring %lld experts/token...\n", (long long)kB);
+  const double tB = decode_median_ms(kB, M);
+  engine.set_active_reduction(0, 0.0);  // restore full precision
+
+  const double Ttar = 1000.0 / target;  // target ms/token
+  int64_t rec = k; double proj_ms = tA; std::string verdict;
+  if (kB < k && tA > 0 && tB > 0 && tA != tB) {
+    double b = (tA - tB) / double(k - kB);      // ms per expert
+    double a = tA - b * k;                        // fixed ms (compute/shared)
+    if (b <= 0) { rec = k; verdict = "fewer experts didn't speed up (compute-bound) — keep full precision"; }
+    else {
+      double keff = (Ttar - a) / b;
+      if (keff >= k)      { rec = k;   verdict = "target already met at full precision"; }
+      else if (keff < 1)  { rec = 1;   verdict = "unreachable even at 1 expert/token — quantize to fit RAM (int2/mixed) or use int4-fse"; }
+      else { rec = (int64_t)std::llround(keff); if (rec >= k) rec = k - 1; if (rec < 1) rec = 1; verdict = "reduce experts/token"; proj_ms = a + b * rec; }
+    }
+  } else {  // single usable point → time ∝ experts through the origin
+    double toksA = tA > 0 ? 1000.0 / tA : 0.0;
+    double keff = toksA > 0 ? k * toksA / target : k;
+    if (keff >= k)     { rec = k; verdict = "target already met at full precision"; }
+    else if (keff < 1) { rec = 1; verdict = "unreachable even at 1 expert/token — quantize (int2/mixed) or int4-fse"; }
+    else { rec = (int64_t)std::llround(keff); proj_ms = tA * (double)k / rec; verdict = "reduce experts/token"; }
+  }
+
+  // Rough active-parameter estimate (the expert part scales with rec; the rest
+  // — attention, dense layers, embedding — is always active).
+  const double per_expert = 3.0 * cfg.moe_intermediate * cfg.hidden_size;   // w13 + w2
+  const double nmoe = (double)std::max<int64_t>(0, cfg.n_layers - cfg.first_k_dense);
+  const double fixed = (double)cfg.n_layers * 2.0 * cfg.hidden_size * (cfg.q_dim() + cfg.kv_dim())
+                     + (double)cfg.first_k_dense * 3.0 * cfg.dense_intermediate * cfg.hidden_size
+                     + (double)cfg.vocab_size * cfg.hidden_size;
+  auto activeB = [&](int64_t ke) { return (fixed + (double)(ke + cfg.n_shared_experts) * per_expert * nmoe) / 1e9; };
+
+  std::printf("\n┌─ agamemnon autotune ────────────────────────────────────────\n");
+  std::printf("│ target      %.1f tok/s\n", target);
+  std::printf("│ measured    %lld experts/tok → %.2f tok/s   ·   %lld → %.2f tok/s\n",
+              (long long)k, tA > 0 ? 1000.0 / tA : 0.0, (long long)kB, tB > 0 ? 1000.0 / tB : 0.0);
+  std::printf("│ trained     %lld experts/token (~%.0fB active)\n", (long long)k, activeB(k));
+  std::printf("├──────────────────────────────────────────────────────────────\n");
+  if (rec >= k) {
+    std::printf("│ recommend   keep all %lld experts/token — %s\n", (long long)k, verdict.c_str());
+  } else {
+    std::printf("│ recommend   %lld experts/token  (~%.0fB active, ~%.2f tok/s projected)\n",
+                (long long)rec, activeB(rec), proj_ms > 0 ? 1000.0 / proj_ms : 0.0);
+    std::printf("│             %s\n", verdict.c_str());
+  }
+  const bool reachable = (rec >= k) || (proj_ms > 0 && 1000.0 / proj_ms >= target * 0.9);
+  // Persist only a reduction that actually helps reach the target — never
+  // silently drop quality below what the target needs.
+  if (!tune_out.empty()) {
+    FILE* f = std::fopen(tune_out.c_str(), "w");
+    if (f) {
+      if (rec >= k || !reachable) std::fprintf(f, "# autotune: full precision (no expert cap)\n");
+      else std::fprintf(f, "AGA_TOPK=%lld\n", (long long)rec);
+      std::fclose(f);
+    }
+    if (rec < k && reachable) std::printf("│ saved       AGA_TOPK=%lld → applied automatically by chat/serve\n", (long long)rec);
+  }
+  if (!reachable && rec < k)
+    std::printf("│ note        target out of reach by expert count alone — build int4-fse\n"
+                "│             (lossless, -27%% I/O) and/or a smaller quant (int2/mixed).\n");
+  std::printf("└──────────────────────────────────────────────────────────────\n");
+  std::fflush(stdout);
+  return 0;
+}
+
 static void usage() {
   std::fprintf(stderr,
       "Usage: aga-run --model DIR (--prompt TEXT | --chat) [options]\n"
@@ -320,6 +438,8 @@ static void usage() {
       "  --chat             interactive multi-turn chat REPL (streams + per-turn stats)\n"
       "  --watch            in chat, show the live expert routing heatmap each turn\n"
       "  --evaluate         run the benchmark suite (perplexity + throughput scorecard)\n"
+      "  --autotune         size experts/token for --target tok/s (writes --tune-out)\n"
+      "  --target F         autotune throughput target in tok/s (default 5)\n"
       "  --profile P        fullspeed | balanced | fullquality (tunes RAM/GPU/prefetch)\n"
       "  --effort F         chat thinking-effort level 0..0.99 (default 0.7)\n"
       "  --max-tokens N     max new tokens (default 128, chat 512)\n"
@@ -339,10 +459,11 @@ static const char* arg(int argc, char** argv, int& i) {
 }
 
 int main(int argc, char** argv) {
-  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out;
+  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out, tune_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
-  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false;
+  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false, do_tune = false;
+  double tune_target = 5.0;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -352,6 +473,9 @@ int main(int argc, char** argv) {
     else if (a == "--chat") chat = true;
     else if (a == "--watch") watch = true;  // live routing heatmap in chat
     else if (a == "--evaluate") do_eval = true;
+    else if (a == "--autotune") do_tune = true;
+    else if (a == "--target") tune_target = std::atof(arg(argc, argv, i));
+    else if (a == "--tune-out") tune_out = arg(argc, argv, i);
     else if (a == "--profile") profile = arg(argc, argv, i);
     else if (a == "--effort") effort = arg(argc, argv, i);
     else if (a == "--max-tokens") { opts.max_tokens = std::atoi(arg(argc, argv, i)); max_tokens_set = true; }
@@ -372,13 +496,14 @@ int main(int argc, char** argv) {
   if (self_check) return run_self_check(model_dir);
   if (!profile.empty()) apply_profile(profile, device);
   else profile = "balanced";
-  if (!chat && !do_eval && prompt.empty() && token_ids.empty()) { usage(); return 2; }
+  if (!chat && !do_eval && !do_tune && prompt.empty() && token_ids.empty()) { usage(); return 2; }
   if (chat && !max_tokens_set) opts.max_tokens = 512;  // longer replies by default in chat
   if (do_eval && !max_tokens_set) opts.max_tokens = 64;  // modest decode run for the benchmark
 
   try {
     auto engine = InferenceEngine::load(model_dir, device);
     auto tok = Tokenizer::load(model_dir, engine->config());
+    if (do_tune) return autotune(*engine, *tok, tune_target, tune_out);
     if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);
     if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy
     if (chat) return chat_repl(*engine, *tok, opts, effort, profile, watch);
