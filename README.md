@@ -186,37 +186,41 @@ levels):
 ```
 (numbers illustrative). Lower `--max-tokens` on slow/I/O-bound hardware.
 
-### See what the experts are doing — `agamemnon inspect`
+### See inside the model — `agamemnon inspect`
 
 `agamemnon inspect [profile]` routes a prompt through the model, records
-per-expert usage, and draws it in the terminal — a **GitHub-contribution-style
-heatmap** (rows = MoE layers, columns = experts, shaded by how often each was
-routed to) plus a **routing graph** (per-layer concentration bars + the hottest
-experts) and a summary:
+per-expert usage, and draws it in the terminal. By default it's **compact** (~30
+lines even for the full 66-layer model):
+
+- a **neural-network map** — the components (embedding, attention, MoE router,
+  routed/shared experts, output) as a themed flow, each part a different colour;
+- a one-line **per-layer activity** bar (one glyph per layer, so all 66 fit on a
+  single line, coloured by routing concentration in the accent blue `#009fe3`);
+- the **hottest experts** graph — which experts actually did the work;
+- a **summary** (coverage, hot-tail share).
 
 ```
- expert activation heatmap
-  routed  less ·■■■■ more
- L 1 ·■··■···· … ·■■·····■·
- L 2 ··■·····■ … ■···■····
- …
- routing concentration by layer
-  L  1  ████████░░░░░░░░░░  41%   4096 sel
- hottest experts
-  L 42 · e 118  ████████████████  9123
- summary
-  hot-tail share   top 15% of experts handled 63% of routing
+ neural network — Inkling MoE
+  ● embedding   token → hidden  (200k → 6144)
+  ▼ 66 transformer blocks   (layers 0..0 dense, 1..65 MoE)
+  │  ● attention   sliding-window / global · QK-norm · RoPE
+  │  ● MoE router   picks top-6 of 256 experts + 2 shared
+  ● final norm → unembed → logits
+  per-layer routing concentration  (each glyph = one layer)
+  ▃▃▄▅▇▅▃▂▁… 
+ hottest experts (who did the work)
+  L42 · e118  ████████████████  9123
 ```
 
-Options: `--prompt TEXT` (what to route), `--max-tokens N`, `--layer L` (zoom one
-layer as a bar chart), `--freq FILE` (re-render a saved `--freq-out` dump without
-re-running). The heatmap auto-bins columns to your terminal width. This is the
-same per-expert data the mixed-precision calibrator uses — a high hot-tail share
-is the signal that `agamemnon build mixed` will pay off.
+Flags: `--heatmap` adds the full GitHub-style layers×experts grid (the big one),
+`--net` shows only the network map, `--layer L` zooms one layer as a bar chart,
+`--prompt TEXT` / `--max-tokens N` control the routing sample, `--freq FILE`
+re-renders a saved `--freq-out` dump without re-running. A high hot-tail share is
+the signal that `agamemnon build mixed` will pay off.
 
 **Live during chat:** `agamemnon chat --watch` redraws a compact routing heatmap
-after every turn (or type `/map` any time), so you watch the schema *evolve* as
-the conversation grows — the CLI equivalent of a live routing dashboard.
+(same `#009fe3` palette) after every turn — or type `/map` any time — so you watch
+the schema *evolve* as the conversation grows.
 
 **There is no conversion step** — the engine reads Inkling's native
 `config.json` + `*.safetensors` directly and streams the experts from disk. A

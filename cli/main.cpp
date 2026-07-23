@@ -54,7 +54,8 @@ static int term_cols() {
 // stdout). Colors via ANSI truecolor; columns auto-binned to the terminal width.
 static void render_live_heatmap(const InferenceEngine& engine) {
   auto grid = engine.expert_heat();
-  static const int R[4] = {14, 0, 38, 57}, G[4] = {68, 109, 166, 211}, B[4] = {41, 50, 65, 83};
+  // Heat ramp built around #009fe3 (agamemnon accent blue), faint → bright.
+  static const int R[4] = {10, 10, 0, 92}, G[4] = {74, 111, 159, 200}, B[4] = {99, 156, 227, 245};
   uint32_t mx = 0; unsigned long long total = 0;
   std::vector<int> moe;
   for (int l = 0; l < (int)grid.size(); ++l) {

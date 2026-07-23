@@ -162,24 +162,28 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
     port = int(port)
     groups = [
         ("TALK & SERVE", [
-            ("agamemnon chat " + rec, "interactive REPL — streams the reply + per-turn tok/s"),
+            (f"agamemnon chat {rec} [--watch]", "chat REPL; --watch shows the live routing heatmap (or /map)"),
             (f"agamemnon serve {rec} --port {port}", "OpenAI-compatible HTTP server"),
         ]),
-        ("BENCHMARK & INSPECT", [
-            ("agamemnon evaluate " + rec, "perplexity + prefill/decode tok/s + latency + I/O scorecard"),
-            ("agamemnon inspect " + rec, "GitHub-style expert heatmap + routing graph in the terminal"),
+        ("BENCHMARK & VISUALIZE", [
+            (f"agamemnon evaluate {rec} [--max-tokens N]", "perplexity + tok/s + latency + I/O scorecard"),
+            (f"agamemnon inspect {rec} [--heatmap|--net|--layer L]", "neural-net map + experts heatmap in the terminal"),
         ]),
-        ("BUILD CHECKPOINTS  (one-time each, from the bf16 source)", [
-            ("agamemnon build int4", "~4x smaller, fast integer kernel — the balanced default"),
+        ("BUILD CHECKPOINTS  (one-time each, from the bf16 source; add --d to detach)", [
+            ("agamemnon build int4 [--d]", "~4x smaller, fast integer kernel — the balanced default"),
             ("agamemnon build int4-fse", "int4 + lossless rANS — ~27% less disk I/O, bit-identical"),
-            ("agamemnon build int2", "~8x smaller, fits tight RAM"),
+            ("agamemnon build int2 | int8 | vq2 | auto", "other widths (int8-fse/int2-fse also work)"),
             ("agamemnon build mixed", "hot int4 / cold int2, activation-aware — best at fullspeed"),
-            ("agamemnon build auto", "pick the widest width that fits your RAM"),
         ]),
         ("INSPECT & MANAGE", [
             ("agamemnon models", "list local checkpoints (size + kind)"),
             ("agamemnon install", "put agamemnon on your PATH"),
             ("agamemnon --help", "full command reference"),
+        ]),
+        ("TUNE  (env vars; compare with `agamemnon evaluate`)", [
+            ("AGA_TOPK=3 agamemnon chat", "run 3 experts/token (~20B active) — less disk I/O"),
+            ("AGA_SPEC=1 agamemnon chat", "speculative decode (helps only I/O-bound + repetitive)"),
+            ("AGA_GPU=1  agamemnon serve", "offload experts to the GPU (CUDA build)"),
         ]),
     ]
     if _HAVE_RICH:

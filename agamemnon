@@ -284,8 +284,8 @@ case "$cmd" in
     # Visualize MoE expert routing: run a prompt collecting per-expert usage,
     # then render a GitHub-style heatmap + routing graph in the terminal.
     ensure_built; parse_common "$@"
-    # Pull optional --prompt / --max-tokens / --layer / --freq out of REST.
-    PROMPT=""; MAXTOK=24; LAYER=""; FREQ=""
+    # Pull optional flags out of REST.
+    PROMPT=""; MAXTOK=24; LAYER=""; FREQ=""; VIZFLAGS=""
     set -- ${REST[@]+"${REST[@]}"}
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -293,6 +293,9 @@ case "$cmd" in
         --max-tokens) MAXTOK="$2"; shift 2 ;;
         --layer) LAYER="$2"; shift 2 ;;
         --freq) FREQ="$2"; shift 2 ;;
+        --heatmap) VIZFLAGS="$VIZFLAGS --heatmap"; shift ;;
+        --net) VIZFLAGS="$VIZFLAGS --net"; shift ;;
+        --top) VIZFLAGS="$VIZFLAGS --top $2"; shift 2 ;;
         *) shift ;;
       esac
     done
@@ -307,7 +310,7 @@ case "$cmd" in
              --temp 0 --freq-out "$FREQ" >/dev/null || die "inspection run failed"
     fi
     "$(PYBIN)" -m pip install -q rich >/dev/null 2>&1 || true
-    exec "$(PYBIN)" "$ROOT/tools/viz.py" "$FREQ" --model "$MODEL" ${LAYER:+--layer "$LAYER"}
+    exec "$(PYBIN)" "$ROOT/tools/viz.py" "$FREQ" --model "$MODEL" ${LAYER:+--layer "$LAYER"} $VIZFLAGS
     ;;
   build)
     do_build "$@"
@@ -331,8 +334,10 @@ agamemnon — run Inkling locally
   agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
   agamemnon evaluate [PROFILE] [--max-tokens N]   benchmark on your hardware:
                   perplexity + prefill/decode tok/s + latency + I/O scorecard.
-  agamemnon inspect [PROFILE] [--prompt T] [--layer L]   visualize MoE routing:
-                  GitHub-style expert heatmap + concentration graph in the terminal.
+  agamemnon inspect [PROFILE] [--prompt T] [--heatmap] [--net] [--layer L]
+                  visualize the model: neural-network map (themed) + per-layer
+                  activity + hottest experts; --heatmap adds the full grid,
+                  --net shows only the network, --layer L zooms one layer.
   agamemnon build TARGET      build a checkpoint (see targets below).
   agamemnon models            list local checkpoints (size + kind).
   agamemnon setup             interactive wizard (build, get model, quantize).
