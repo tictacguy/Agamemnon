@@ -136,6 +136,7 @@ you drive it from the CLI:
 agamemnon chat balanced        # talk to it (fullspeed | fullquality)
 agamemnon serve balanced --port 31020
 agamemnon evaluate balanced    # benchmark on YOUR hardware (see below)
+agamemnon inspect balanced     # visualize MoE routing (heatmap + graph, see below)
 agamemnon build int4           # int8 | int2 | vq2 | auto
 agamemnon build int4-fse       # + lossless rANS, ~27% less disk I/O
 agamemnon build mixed          # hot int4 / cold int2, activation-aware
@@ -169,6 +170,34 @@ levels):
 └──────────────────────────────────────────────────────────────
 ```
 (numbers illustrative). Lower `--max-tokens` on slow/I/O-bound hardware.
+
+### See what the experts are doing — `agamemnon inspect`
+
+`agamemnon inspect [profile]` routes a prompt through the model, records
+per-expert usage, and draws it in the terminal — a **GitHub-contribution-style
+heatmap** (rows = MoE layers, columns = experts, shaded by how often each was
+routed to) plus a **routing graph** (per-layer concentration bars + the hottest
+experts) and a summary:
+
+```
+ expert activation heatmap
+  routed  less ·■■■■ more
+ L 1 ·■··■···· … ·■■·····■·
+ L 2 ··■·····■ … ■···■····
+ …
+ routing concentration by layer
+  L  1  ████████░░░░░░░░░░  41%   4096 sel
+ hottest experts
+  L 42 · e 118  ████████████████  9123
+ summary
+  hot-tail share   top 15% of experts handled 63% of routing
+```
+
+Options: `--prompt TEXT` (what to route), `--max-tokens N`, `--layer L` (zoom one
+layer as a bar chart), `--freq FILE` (re-render a saved `--freq-out` dump without
+re-running). The heatmap auto-bins columns to your terminal width. This is the
+same per-expert data the mixed-precision calibrator uses — a high hot-tail share
+is the signal that `agamemnon build mixed` will pay off.
 
 **There is no conversion step** — the engine reads Inkling's native
 `config.json` + `*.safetensors` directly and streams the experts from disk. A

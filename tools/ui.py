@@ -165,8 +165,9 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
             ("agamemnon chat " + rec, "interactive REPL — streams the reply + per-turn tok/s"),
             (f"agamemnon serve {rec} --port {port}", "OpenAI-compatible HTTP server"),
         ]),
-        ("BENCHMARK YOUR HARDWARE", [
+        ("BENCHMARK & INSPECT", [
             ("agamemnon evaluate " + rec, "perplexity + prefill/decode tok/s + latency + I/O scorecard"),
+            ("agamemnon inspect " + rec, "GitHub-style expert heatmap + routing graph in the terminal"),
         ]),
         ("BUILD CHECKPOINTS  (one-time each, from the bf16 source)", [
             ("agamemnon build int4", "~4x smaller, fast integer kernel — the balanced default"),

@@ -257,6 +257,32 @@ case "$cmd" in
     echo "agamemnon: evaluate profile=$PROFILE  model=$MODEL" >&2
     exec "$RUN" --model "$MODEL" --profile "$PROFILE" --evaluate ${REST[@]+"${REST[@]}"}
     ;;
+  inspect|viz|heatmap)
+    # Visualize MoE expert routing: run a prompt collecting per-expert usage,
+    # then render a GitHub-style heatmap + routing graph in the terminal.
+    ensure_built; parse_common "$@"
+    # Pull optional --prompt / --max-tokens / --layer / --freq out of REST.
+    PROMPT=""; MAXTOK=48; LAYER=""; FREQ=""
+    set -- ${REST[@]+"${REST[@]}"}
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --prompt) PROMPT="$2"; shift 2 ;;
+        --max-tokens) MAXTOK="$2"; shift 2 ;;
+        --layer) LAYER="$2"; shift 2 ;;
+        --freq) FREQ="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [ -z "$FREQ" ]; then
+      [ -n "$PROMPT" ] || PROMPT="The history of science is the study of how the natural world has been understood. Explain, step by step, why the sky is blue."
+      FREQ="$(mktemp "${TMPDIR:-/tmp}/aga-freq.XXXXXX")"  # X's must end the template (macOS)
+      echo "agamemnon: inspect — routing a prompt through $MODEL to collect expert usage..." >&2
+      "$RUN" --model "$MODEL" --profile "$PROFILE" --prompt "$PROMPT" --max-tokens "$MAXTOK" \
+             --temp 0 --freq-out "$FREQ" >/dev/null 2>&1 || die "inspection run failed"
+    fi
+    "$(PYBIN)" -m pip install -q rich >/dev/null 2>&1 || true
+    exec "$(PYBIN)" "$ROOT/tools/viz.py" "$FREQ" --model "$MODEL" ${LAYER:+--layer "$LAYER"}
+    ;;
   build)
     do_build "$@"
     ;;
@@ -278,6 +304,8 @@ agamemnon — run Inkling locally
   agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
   agamemnon evaluate [PROFILE] [--max-tokens N]   benchmark on your hardware:
                   perplexity + prefill/decode tok/s + latency + I/O scorecard.
+  agamemnon inspect [PROFILE] [--prompt T] [--layer L]   visualize MoE routing:
+                  GitHub-style expert heatmap + concentration graph in the terminal.
   agamemnon build TARGET      build a checkpoint (see targets below).
   agamemnon models            list local checkpoints (size + kind).
   agamemnon setup             interactive wizard (build, get model, quantize).
