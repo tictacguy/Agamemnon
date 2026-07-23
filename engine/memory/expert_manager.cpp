@@ -407,6 +407,17 @@ void ExpertManager::dump_frequencies(const std::string& path) const {
   std::fclose(f);
 }
 
+std::vector<std::vector<uint32_t>> ExpertManager::heat_grid() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<std::vector<uint32_t>> g(cfg_.n_layers,
+                                       std::vector<uint32_t>(cfg_.n_routed_experts, 0));
+  for (auto& [k, s] : slots_) {
+    int64_t L = k / cfg_.n_routed_experts, e = k % cfg_.n_routed_experts;
+    if (L >= 0 && L < cfg_.n_layers && e >= 0 && e < cfg_.n_routed_experts) g[L][e] = s.heat;
+  }
+  return g;
+}
+
 ExpertManagerStats ExpertManager::stats() const {
   std::lock_guard<std::mutex> lock(mu_);
   ExpertManagerStats s = stats_;

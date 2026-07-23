@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include <sys/ioctl.h>
 
 #include "aga/engine.hpp"
 #include "aga/generate.hpp"
@@ -39,6 +40,63 @@ static void apply_profile(const std::string& profile, std::string& device) {
   }
 }
 
+static int term_cols() {
+  struct winsize ws;
+  if (ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+  if (const char* c = std::getenv("COLUMNS")) { int v = std::atoi(c); if (v > 0) return v; }
+  return 80;
+}
+
+// Live MoE routing heatmap for the chat REPL: a GitHub-contribution-style grid
+// (rows = MoE layers used so far, columns = experts, shaded by how often each was
+// routed to). Redraws from the engine's running heat, so it shows the routing
+// schema *evolve* across the conversation. Rendered to stderr (the reply is on
+// stdout). Colors via ANSI truecolor; columns auto-binned to the terminal width.
+static void render_live_heatmap(const InferenceEngine& engine) {
+  auto grid = engine.expert_heat();
+  static const int R[4] = {14, 0, 38, 57}, G[4] = {68, 109, 166, 211}, B[4] = {41, 50, 65, 83};
+  uint32_t mx = 0; unsigned long long total = 0;
+  std::vector<int> moe;
+  for (int l = 0; l < (int)grid.size(); ++l) {
+    uint32_t s = 0;
+    for (uint32_t v : grid[l]) { s += v; if (v > mx) mx = v; }
+    if (s > 0) { moe.push_back(l); total += s; }
+  }
+  if (moe.empty() || mx == 0) { std::fprintf(stderr, "  [no routing recorded yet]\n"); return; }
+  const int nexp = (int)grid[0].size();
+  const int label_w = 5;
+  const int avail = std::max(8, term_cols() - label_w - 2);
+  const int binsz = std::max(1, (nexp + avail - 1) / avail);
+  const int ncols = (nexp + binsz - 1) / binsz;
+  auto cell = [&](uint32_t v) -> std::string {
+    if (v == 0) return "\033[38;5;236m·\033[0m";
+    double f = std::log1p((double)v) / std::log1p((double)mx);
+    int lv = std::max(1, std::min(4, (int)std::ceil(f * 4)));
+    char b[48];
+    std::snprintf(b, sizeof b, "\033[38;2;%d;%d;%dm■\033[0m", R[lv-1], G[lv-1], B[lv-1]);
+    return b;
+  };
+  std::fprintf(stderr, "\n  expert routing heatmap  (less \033[38;5;236m\xc2\xb7\033[0m");
+  for (int i = 0; i < 4; ++i) std::fprintf(stderr, "\033[38;2;%d;%d;%dm■\033[0m", R[i], G[i], B[i]);
+  std::fprintf(stderr, " more%s)\n", binsz > 1 ? "  — cells binned" : "");
+  for (int l : moe) {
+    std::string row;
+    for (int c = 0; c < ncols; ++c) {
+      uint32_t v = 0;
+      for (int e = c * binsz; e < std::min(nexp, (c + 1) * binsz); ++e) v = std::max(v, grid[l][e]);
+      row += cell(v);
+    }
+    std::fprintf(stderr, "  L%-3d %s\n", l, row.c_str());
+  }
+  std::vector<uint32_t> vals;
+  for (int l : moe) for (uint32_t v : grid[l]) if (v > 0) vals.push_back(v);
+  std::sort(vals.begin(), vals.end(), std::greater<uint32_t>());
+  size_t kk = std::max<size_t>(1, vals.size() * 15 / 100);
+  unsigned long long top = 0; for (size_t i = 0; i < kk && i < vals.size(); ++i) top += vals[i];
+  std::fprintf(stderr, "  %llu routed selections \xc2\xb7 top 15%% of experts handled %.0f%% of routing\n\n",
+               total, total ? 100.0 * top / total : 0.0);
+}
+
 // ---------------------------------------------------------------------------
 // Interactive chat REPL: loads the model once, keeps the KV cache across turns
 // (only the new turn's tokens are prefilled), streams the reply, and prints
@@ -46,7 +104,7 @@ static void apply_profile(const std::string& profile, std::string& device) {
 // ---------------------------------------------------------------------------
 static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
                      const GenerationOptions& opts, const std::string& effort,
-                     const std::string& profile) {
+                     const std::string& profile, bool watch) {
   using clock = std::chrono::steady_clock;
   const ModelConfig& cfg = engine.config();
   const int64_t max_ctx = std::min<int64_t>(cfg.max_seq_len, 8192);
@@ -73,8 +131,9 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
 
   std::fprintf(stderr,
       "\nagamemnon chat  [profile: %s | backend: %s]\n"
-      "  type your message and press enter; '/reset' clears context, '/exit' quits.\n\n",
-      profile.c_str(), engine.device());
+      "  type your message and press enter; '/reset' clears context, '/map' shows the\n"
+      "  live expert routing heatmap%s, '/exit' quits.\n\n",
+      profile.c_str(), engine.device(), watch ? " (auto after each turn)" : "");
 
   std::string line;
   bool first = true;
@@ -84,6 +143,7 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
     if (line == "/exit" || line == "/quit") break;
     if (line == "/reset") { engine.reset(max_ctx); history.clear(); first = true;
                             std::fprintf(stderr, "  [context cleared]\n\n"); continue; }
+    if (line == "/map") { render_live_heatmap(engine); continue; }
     if (line.empty()) continue;
 
     // Build this turn's template fragment (BOS + effort system only on turn 1).
@@ -130,6 +190,7 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
         (int)ids.size(), prefill_s, ids.size() / (prefill_s > 0 ? prefill_s : 1),
         gen, decode_s, gen / (decode_s > 0 ? decode_s : 1), prefill_s + decode_s,
         (long long)engine.position(), (long long)max_ctx);
+    if (watch) render_live_heatmap(engine);  // show the routing schema evolve
   }
   std::fprintf(stderr, "\n  bye.\n");
   return 0;
@@ -238,6 +299,7 @@ static void usage() {
       "  --model DIR        model directory (native Inkling checkpoint)\n"
       "  --prompt TEXT      one-shot prompt text\n"
       "  --chat             interactive multi-turn chat REPL (streams + per-turn stats)\n"
+      "  --watch            in chat, show the live expert routing heatmap each turn\n"
       "  --evaluate         run the benchmark suite (perplexity + throughput scorecard)\n"
       "  --profile P        fullspeed | balanced | fullquality (tunes RAM/GPU/prefetch)\n"
       "  --effort F         chat thinking-effort level 0..0.99 (default 0.7)\n"
@@ -261,7 +323,7 @@ int main(int argc, char** argv) {
   std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
-  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false;
+  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -269,6 +331,7 @@ int main(int argc, char** argv) {
     else if (a == "--token-ids") token_ids = arg(argc, argv, i);
     else if (a == "--prompt") prompt = arg(argc, argv, i);
     else if (a == "--chat") chat = true;
+    else if (a == "--watch") watch = true;  // live routing heatmap in chat
     else if (a == "--evaluate") do_eval = true;
     else if (a == "--profile") profile = arg(argc, argv, i);
     else if (a == "--effort") effort = arg(argc, argv, i);
@@ -299,7 +362,7 @@ int main(int argc, char** argv) {
     auto tok = Tokenizer::load(model_dir, engine->config());
     if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);
     if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy
-    if (chat) return chat_repl(*engine, *tok, opts, effort, profile);
+    if (chat) return chat_repl(*engine, *tok, opts, effort, profile, watch);
 
     std::vector<int> prompt_ids;
     if (!token_ids.empty()) {  // raw ids, bypass tokenizer (exact reference debugging)

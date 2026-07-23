@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "aga/config.hpp"
 #include "aga/expert_manager.hpp"
@@ -61,6 +62,9 @@ class InferenceEngine {
 
   // Dump per-expert selection counts (for the mixed-precision calibrator).
   virtual void dump_expert_frequencies(const std::string& /*path*/) {}
+
+  // Live per-(layer,expert) heat grid for the terminal heatmap (chat --watch).
+  virtual std::vector<std::vector<uint32_t>> expert_heat() const { return {}; }
 
   // Importance-matrix calibration (activation-aware quantization).
   virtual void enable_imatrix() {}

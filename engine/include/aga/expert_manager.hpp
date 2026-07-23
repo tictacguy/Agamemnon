@@ -67,6 +67,10 @@ class ExpertManager {
   // precision quantizer to decide which experts deserve higher precision.
   void dump_frequencies(const std::string& path) const;
 
+  // Dense per-(layer,expert) heat grid [n_layers][n_routed_experts] for the live
+  // terminal heatmap (`agamemnon chat --watch` / `/map`). Untouched = 0.
+  std::vector<std::vector<uint32_t>> heat_grid() const;
+
   ExpertManagerStats stats() const;
   const ModelConfig& config() const { return cfg_; }
 

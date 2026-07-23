@@ -105,6 +105,18 @@ acceptance drops (so it never *costs* I/O on unpredictable text) and re-engages 
 repetitive spans — code, JSON, quoted text — where it pays the most. `AGA_NO_SPEC`
 disables it; `AGA_SPEC_K` sets the draft length.
 
+**Fewer active experts (`AGA_TOPK` / `AGA_TOPP`).** Inkling is trained top-6
+routed. Running fewer experts per token streams fewer of them from disk — the
+same I/O lever as quantizing, but along a different axis. `AGA_TOPK=3` runs the
+top-3 (≈20B active instead of ≈40B); `AGA_TOPP=0.9` is adaptive (keep the fewest
+top experts whose combined gate weight reaches 0.9). The combining softmax
+renormalizes over whatever is kept, so the gate stays valid. Notably, `int4` at
+top-3 streams the *same bytes/token* as `int2` at top-6 — full-precision weights
+on the experts that matter vs degraded weights on all of them — so it's a real
+alternative to aggressive quantization. Which wins is workload-dependent:
+**measure both with `agamemnon evaluate`** (it reports perplexity and tok/s). Set
+to the trained value or unset for no change.
+
 **What sets decode speed:** whether the active expert set fits in RAM. When it
 does (pick a quantization whose experts fit — that's what `--dtype auto` and the
 `fullspeed` profile aim for), decode is compute-bound and fast; when the set is
@@ -198,6 +210,10 @@ layer as a bar chart), `--freq FILE` (re-render a saved `--freq-out` dump withou
 re-running). The heatmap auto-bins columns to your terminal width. This is the
 same per-expert data the mixed-precision calibrator uses — a high hot-tail share
 is the signal that `agamemnon build mixed` will pay off.
+
+**Live during chat:** `agamemnon chat --watch` redraws a compact routing heatmap
+after every turn (or type `/map` any time), so you watch the schema *evolve* as
+the conversation grows — the CLI equivalent of a live routing dashboard.
 
 **There is no conversion step** — the engine reads Inkling's native
 `config.json` + `*.safetensors` directly and streams the experts from disk. A

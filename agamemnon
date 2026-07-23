@@ -299,8 +299,9 @@ case "$cmd" in
     cat >&2 <<EOF
 agamemnon — run Inkling locally
 
-  agamemnon chat  [PROFILE] [--model DIR]     interactive chat REPL: streams the
-                  reply, shows prefill/decode timing and tokens/sec each turn.
+  agamemnon chat  [PROFILE] [--model DIR] [--watch]   interactive chat REPL:
+                  streams the reply + per-turn timing; --watch (or /map) shows the
+                  live expert routing heatmap as the conversation evolves.
   agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
   agamemnon evaluate [PROFILE] [--max-tokens N]   benchmark on your hardware:
                   perplexity + prefill/decode tok/s + latency + I/O scorecard.
@@ -323,6 +324,11 @@ BUILD TARGET:
 
 The checkpoint is auto-resolved from the profile; a missing quantized tier is
 built on demand from the bf16 source.
+
+TUNING (env): AGA_TOPK=N run fewer routed experts/token (e.g. 3 → ~20B active,
+        less disk I/O); AGA_TOPP=p adaptive version; AGA_NO_SPEC disable
+        speculative decoding; AGA_SPEC_K=N its draft length. Compare with
+        'agamemnon evaluate'.
 EOF
     [ -z "$cmd" ] && exit 1 || exit 0
     ;;

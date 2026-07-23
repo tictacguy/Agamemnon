@@ -1,4 +1,5 @@
 #include "aga/model.hpp"
+#include <functional>
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,15 @@ namespace aga {
 static bool g_no_sconv = false, g_no_qknorm = false, g_norm_plus1 = false, g_dump = false;
 static bool g_pilot = true;  // cross-layer router-pilot prefetch (AGA_NO_PILOT disables)
 static std::string g_pos_override;
+// Active-expert reduction: run fewer than the trained top-k routed experts per
+// token, streaming fewer experts from disk (faster, at some quality cost).
+//   AGA_TOPK=N  hard cap (e.g. 3 → ~20B active instead of ~40B)
+//   AGA_TOPP=p  adaptive: keep the smallest set of top experts whose combined
+//               gate weight reaches p (e.g. 0.9) — per-token, decode path.
+// The combining softmax renormalizes over whatever is kept, so the gate stays a
+// valid distribution. 0/unset => the trained k (no change). Measure with evaluate.
+static int64_t g_topk = 0;
+static double g_topp = 0.0;
 static void load_debug_flags() {
   g_no_sconv = std::getenv("AGA_NO_SCONV") != nullptr;
   g_no_qknorm = std::getenv("AGA_NO_QKNORM") != nullptr;
@@ -31,6 +41,27 @@ static void load_debug_flags() {
   g_dump = std::getenv("AGA_DUMP") != nullptr;              // dump per-layer activations (pos 0)
   g_pilot = std::getenv("AGA_NO_PILOT") == nullptr;
   if (const char* p = std::getenv("AGA_POS")) g_pos_override = p;
+  if (const char* k = std::getenv("AGA_TOPK")) { long v = std::atol(k); if (v > 0) g_topk = v; }
+  if (const char* p = std::getenv("AGA_TOPP")) { double v = std::atof(p); if (v > 0 && v < 1) g_topp = v; }
+}
+
+// logsigmoid, used both for the combining weights and the adaptive-k cutoff.
+static inline float aga_logsig(float x) {
+  return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x));
+}
+// Decide how many of the sorted top-k routed experts (idx, by combining logit)
+// to actually run. `logit(i)` returns the raw router logit of the i-th kept
+// expert. Returns keff in [1, k].
+static int64_t effective_topk(int64_t k, const std::function<float(int64_t)>& logit) {
+  if (g_topk > 0) return std::max<int64_t>(1, std::min<int64_t>(k, g_topk));
+  if (g_topp > 0.0) {
+    std::vector<double> w(k); double mx = -1e30;
+    for (int64_t i = 0; i < k; ++i) { w[i] = aga_logsig(logit(i)); if (w[i] > mx) mx = w[i]; }
+    double Z = 0.0; for (auto& v : w) { v = std::exp(v - mx); Z += v; }
+    double cum = 0.0;
+    for (int64_t i = 0; i < k; ++i) { cum += w[i] / Z; if (cum >= g_topp) return i + 1; }
+  }
+  return k;
 }
 
 // Activation dump for cross-checking against a reference implementation.
@@ -448,6 +479,9 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
                     [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
   idx.resize(k);
+  // Optionally run fewer experts (AGA_TOPK / AGA_TOPP) — streams fewer per token.
+  idx.resize(effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }));
+  const int64_t kr = (int64_t)idx.size();  // routed experts actually run this token
 
   // The moment the router picks, kick the async load of this token's routed
   // experts so their I/O overlaps the shared-expert compute below.
@@ -456,7 +490,7 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   // Combining weights (Inkling): softmax over logsigmoid of the RAW logits of the
   // selected routed experts + the shared experts, times route_scale * global_scale.
   auto logsig = [](float x) { return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x)); };
-  const int64_t kt = k + n_shared;
+  const int64_t kt = kr + n_shared;
   std::vector<float> lp;
   lp.reserve(kt);
   for (int64_t e : idx) lp.push_back(logsig(logits[e]));
@@ -479,7 +513,7 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
     for (int64_t j = 0; j < n_shared; ++j) {
       ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, inter, hidden, /*interleaved=*/true);
       if (!sh.valid()) break;
-      sg.push_back(sh.gate); su.push_back(sh.up); sd.push_back(sh.down); sw.push_back(wts[k + j]);
+      sg.push_back(sh.gate); su.push_back(sh.up); sd.push_back(sh.down); sw.push_back(wts[kr + j]);
     }
     if (!sg.empty()) {
       have_shared = true;
@@ -491,8 +525,8 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   // Routed experts (now warmed by the overlapped prefetch), into `out`.
   std::vector<WeightRef> g_w, u_w, d_w;
   std::vector<float> w_w;
-  g_w.reserve(k);
-  for (int64_t i = 0; i < k; ++i) {
+  g_w.reserve(kr);
+  for (int64_t i = 0; i < kr; ++i) {
     ExpertHandle h = experts_->acquire(layer, idx[i]);
     if (!h.valid()) throw std::runtime_error("expert acquire failed");
     g_w.push_back(h.gate); u_w.push_back(h.up); d_w.push_back(h.down);
@@ -630,7 +664,9 @@ void Model::pilot_prefetch(int64_t layer, const float* hidden) {
   for (int64_t i = 0; i < n_exp; ++i) idx[i] = i;
   std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
                     [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
-  for (int64_t i = 0; i < k; ++i) experts_->prefetch(layer, idx[i]);
+  // Prefetch only what the router will actually run (respects AGA_TOPK/TOPP).
+  const int64_t kr = effective_topk(k, [&](int64_t i) { return logits[idx[i]]; });
+  for (int64_t i = 0; i < kr; ++i) experts_->prefetch(layer, idx[i]);
 }
 
 // ---------------------------------------------------------------------------
@@ -679,21 +715,22 @@ void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
     for (int64_t i = 0; i < n_exp; ++i) idx[i] = i;
     std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
                       [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
-    const int64_t kt = k + n_shared;
+    const int64_t kr = effective_topk(k, [&](int64_t i) { return logits[idx[i]]; });
+    const int64_t kt = kr + n_shared;
     std::vector<float> lp;
     lp.reserve(kt);
-    for (int64_t i = 0; i < k; ++i) lp.push_back(logsig(logits[idx[i]]));
+    for (int64_t i = 0; i < kr; ++i) lp.push_back(logsig(logits[idx[i]]));
     for (int64_t j = 0; j < n_shared; ++j) lp.push_back(logsig(logits[n_exp + j]));
     float mx = *std::max_element(lp.begin(), lp.end());
     double Z = 0.0; for (float v : lp) Z += std::exp(v - mx);
     const float sc = (float)cfg.routed_scaling * gscale;
-    for (int64_t i = 0; i < k; ++i) {
+    for (int64_t i = 0; i < kr; ++i) {
       tok_of[idx[i]].push_back(t);
       w_of[idx[i]].push_back((float)(std::exp(lp[i] - mx) / Z) * sc);
     }
     for (int64_t j = 0; j < n_shared; ++j)
-      shared_w[j][t] = (float)(std::exp(lp[k + j] - mx) / Z) * sc;
-    if (t == n - 1) seq.route_hist_[layer].assign(idx.begin(), idx.begin() + k);
+      shared_w[j][t] = (float)(std::exp(lp[kr + j] - mx) / Z) * sc;
+    if (t == n - 1) seq.route_hist_[layer].assign(idx.begin(), idx.begin() + kr);
   }
 
   // Kernel scratch (sized to the whole batch; buckets are <= n).
