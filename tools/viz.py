@@ -68,22 +68,44 @@ def term_width():
 
 def load_config(model_dir):
     """Return a dict of the architecture fields we can read from config.json."""
-    c = {"n_experts": 0, "n_layers": 0, "dense_idx": 0, "topk": 0,
-         "n_shared": 0, "hidden": 0, "vocab": 0}
+    c = {"n_experts": 0, "n_layers": 0, "dense_idx": 0, "topk": 0, "n_shared": 0,
+         "hidden": 0, "vocab": 0, "heads": 0, "kv_heads": 0, "head_dim": 0,
+         "swin": 0, "moe_inter": 0, "dense_inter": 0}
     if model_dir:
         p = os.path.join(model_dir, "config.json")
         if os.path.exists(p):
             try:
                 j = json.load(open(p))
                 j = j.get("text_config", j)
-                g = lambda k, d=0: int(j.get(k, d) or d)
+                g = lambda *ks: next((int(j[k]) for k in ks if j.get(k) not in (None, 0)), 0)
                 c.update(n_experts=g("n_routed_experts"), n_layers=g("num_hidden_layers"),
-                         dense_idx=g("dense_mlp_idx"), topk=g("num_experts_per_tok"),
-                         n_shared=g("n_shared_experts"), hidden=g("hidden_size"),
-                         vocab=g("vocab_size"))
+                         dense_idx=g("dense_mlp_idx", "first_k_dense_layer"), topk=g("num_experts_per_tok"),
+                         n_shared=g("n_shared_experts"), hidden=g("hidden_size"), vocab=g("vocab_size"),
+                         heads=g("num_attention_heads"),
+                         kv_heads=g("num_key_value_heads", "swa_num_key_value_heads", "num_attention_heads"),
+                         head_dim=g("head_dim"), swin=g("sliding_window_size", "sliding_window"),
+                         moe_inter=g("moe_intermediate_size", "moe_intermediate", "intermediate_size"),
+                         dense_inter=g("dense_intermediate_size", "intermediate_size"))
             except Exception:
                 pass
     return c
+
+
+# Thematic depth bands — transformer layers specialize by depth, so we colour the
+# network in three "regions" (early/middle/late), the closest honest analogue to
+# "parts of the brain". Intensity still encodes routing; hue encodes the region.
+BANDS = [("#4ec9b0", "early · surface/syntax"),
+         ("#009fe3", "middle · semantics"),
+         ("#c586e0", "late · task/output")]
+
+def band_index(pos_frac):
+    return 0 if pos_frac < 1/3 else (1 if pos_frac < 2/3 else 2)
+
+def human(n):
+    for u, d in (("T", 1e12), ("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if n >= d:
+            return f"{n/d:.1f}{u}".replace(".0", "")
+    return str(int(n))
 
 
 def level(v, vmax):
@@ -113,15 +135,32 @@ def bar(frac, width, color=None):
 
 # --------------------------------------------------------------------------
 def render_network(cfg, freq):
-    """The neural-network map: components drawn as a themed flow, plus a one-line
-    per-layer activity bar (each glyph = one layer)."""
+    """Neural-network map: a themed component flow with real dimensions/params,
+    plus a per-layer activity strip coloured by thematic depth region."""
     nL, dense, nexp = cfg["n_layers"], cfg["dense_idx"], cfg["n_experts"]
     if nL <= 0:
         nL = 1 + max(freq.keys())
     if nexp <= 0:
         nexp = 1 + max((max(m) for m in freq.values() if m), default=0)
+    hid, vocab, topk, nsh = cfg["hidden"], cfg["vocab"], cfg["topk"], cfg["n_shared"]
+    heads, kvh, hd, swin = cfg["heads"], cfg["kv_heads"], cfg["head_dim"], cfg["swin"]
+    minter, dinter = cfg["moe_inter"], cfg["dense_inter"]
+    nmoe = max(0, nL - dense)
 
-    def line(parts):  # parts: list of (text, style|None)
+    # Parameter accounting (rough, from config) for the readout.
+    per_expert = 3 * minter * hid if (minter and hid) else 0
+    q_dim = heads * hd if (heads and hd) else hid
+    kv_dim = kvh * hd if (kvh and hd) else hid
+    attn = nL * (2 * hid * q_dim + 2 * hid * kv_dim)
+    embed = vocab * hid * 2
+    dense_ffn = dense * 3 * dinter * hid
+    routed = nexp * per_expert * nmoe
+    shared_p = nsh * per_expert * nmoe
+    total = attn + embed + dense_ffn + routed + shared_p
+    fixed = attn + embed + dense_ffn
+    def activeB(ke): return (fixed + (ke + nsh) * per_expert * nmoe)
+
+    def line(parts):
         if _RICH:
             t = Text("  ")
             for s, st in parts:
@@ -136,28 +175,31 @@ def render_network(cfg, freq):
     else:
         print("== neural network — Inkling MoE ==")
 
-    vocab = cfg["vocab"] or 0
-    hid = cfg["hidden"] or 0
     line([("● embedding", THEME["embed"]),
-          (f"   token → hidden{f'  ({vocab:,} → {hid})' if hid else ''}", "dim")])
+          (f"    {human(vocab)} tokens → {hid}-d" + (f"   ({human(embed)} params)" if embed else ""), "dim")])
     line([("│", "dim")])
-    line([(f"▼ {nL} transformer blocks", "bold"),
-          (f"   (layers 0..{dense-1} dense, {dense}..{nL-1} MoE)" if dense else "", "dim")])
-    line([("│  ", "dim"), ("● attention", THEME["attn"]),
-          ("   sliding-window / global · QK-norm · RoPE", "dim")])
-    line([("│  ", "dim"), ("● MoE router", THEME["router"]),
-          ("   picks ", "dim"), (f"top-{cfg['topk']}", THEME["router"]), (" of ", "dim"),
-          (f"{nexp} experts", THEME["moe"]),
-          (f" + {cfg['n_shared']} shared", THEME["shared"])])
-    line([("│     ", "dim"), ("■", THEME["moe"]), (" routed experts   ", "dim"),
-          ("■", THEME["shared"]), (" shared (always on)   ", "dim"),
-          ("■", THEME["router"]), (" router", "dim")])
+    line([(f"▼ {nL}× transformer block", "bold"),
+          (f"   layers 0–{dense-1} dense · {dense}–{nL-1} MoE" if dense else "", "dim")])
+    line([("│  ", "dim"), ("├─ ● attention", THEME["attn"]),
+          (f"   {heads} q-heads / {kvh} kv-heads × {hd}d" + (f" · sliding-window {swin}" if swin else "") + " · QK-norm · RoPE", "dim")])
+    line([("│  ", "dim"), ("└─ ● MoE FFN", THEME["moe"]),
+          ("   router → ", "dim"), (f"top-{topk}", THEME["router"]),
+          (" of ", "dim"), (f"{nexp} experts", THEME["moe"]),
+          (f" + {nsh} shared", THEME["shared"]),
+          (f"   (expert FFN {minter}-d, {human(per_expert)} ea)" if per_expert else "", "dim")])
     line([("│", "dim")])
-    line([("● final norm → unembed → logits", THEME["out"])])
+    line([("● norm → unembed → logits", THEME["out"]), (f"    → {human(vocab)} vocab", "dim")])
 
-    # One-line per-layer activity: each glyph = one MoE layer, coloured by how
-    # skewed that layer's routing is (its busiest 15% share). This is the whole
-    # "brain" on a single line, instead of a 66-row grid.
+    if total:
+        line([("", None)])
+        line([("params   ", "dim"), (f"{human(total)} total", "bold"),
+              (f"   ·   {human(activeB(topk))} active/token", "bold"),
+              (f"  (top-{topk}: {human((topk+nsh)*per_expert*nmoe)} experts + {human(fixed)} always-on)", "dim")])
+        line([("note     ", "dim"),
+              ("active params change every token — the experts stream from the full bank, they are not a resident small model", "dim")])
+
+    # Per-layer activity strip: one glyph per MoE layer, HEIGHT = routing
+    # concentration, HUE = thematic depth region (early/middle/late).
     moe = sorted(l for l in freq if freq[l])
     if not moe:
         return
@@ -166,19 +208,26 @@ def render_network(cfg, freq):
         tot = sum(cs)
         if tot <= 0:
             return 0.0
-        k = max(1, int(len(cs) * 0.15))
-        return sum(cs[:k]) / tot
+        kk = max(1, int(len(cs) * 0.15))
+        return sum(cs[:kk]) / tot
     print()
     if _RICH:
-        console.print("  [dim]per-layer routing concentration[/dim]  "
-                      "[dim](each glyph = one layer; taller/brighter = more skewed)[/dim]")
+        console.print(Rule(Text(" thematic regions · per-layer activity ", style=f"bold {ACCENT}"),
+                           style=STEEL, align="left"))
+        leg = Text("  ")
+        for hexc, name in BANDS:
+            leg.append("■ ", style=hexc); leg.append(name + "   ", style="dim")
+        console.print(leg)
         row = Text("  ")
-        for l in moe:
-            row.append_text(blue_glyph(concentration(l)))
+        for i, l in enumerate(moe):
+            hexc = BANDS[band_index(i / max(1, len(moe) - 1))][0]
+            frac = concentration(l)
+            ch = SPARK[int(max(0.0, min(1.0, frac)) * (len(SPARK) - 1))]
+            row.append(ch if frac > 0 else "·", style=hexc if frac > 0 else EMPTY)
         console.print(row)
-        console.print(f"  [dim]L{moe[0]}{' ' * max(0, len(moe) - 6)}→ L{moe[-1]}[/dim]")
+        console.print(f"  [dim]L{moe[0]} … L{moe[-1]}   (height = routing concentration; colour = depth region)[/dim]")
     else:
-        print("  per-layer routing concentration:")
+        print("  thematic regions · per-layer activity (early|middle|late):")
         print("  " + "".join(SPARK[int(concentration(l) * (len(SPARK) - 1))] for l in moe))
 
 

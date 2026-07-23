@@ -349,26 +349,33 @@ static int autotune(InferenceEngine& engine, const Tokenizer& tok,
                      + (double)cfg.first_k_dense * 3.0 * cfg.dense_intermediate * cfg.hidden_size
                      + (double)cfg.vocab_size * cfg.hidden_size;
   auto activeB = [&](int64_t ke) { return (fixed + (double)(ke + cfg.n_shared_experts) * per_expert * nmoe) / 1e9; };
-  const double floorB = activeB(1), fullB = activeB(k);
+  const double fullB = activeB(k);
+  // QUALITY FLOOR: the model was trained top-k; dropping to 1-2 experts produces
+  // word-salad (only the highest-gate experts carry coherent signal). Never auto-
+  // recommend below ~half of k — that keeps most of the gate mass. This is a
+  // heuristic; verify quality with `agamemnon evaluate` (perplexity).
+  const int64_t keff_floor = std::max<int64_t>(2, (k + 1) / 2);
+  const double qminB = activeB(keff_floor);
 
   // --- size mode: pick experts/token for a target active-parameter budget.
-  // Instant (pure arithmetic, no measurement) — this is how you ask for an
-  // "Inkling ~10B" to chat with.
+  // Instant (pure arithmetic, no measurement).
   if (size_gb > 0) {
-    int64_t rec; const char* note;
-    if (size_gb >= fullB)      { rec = k; note = "requested size ≥ the full model — keeping all experts"; }
-    else if (size_gb < floorB) { rec = 1; note = "below the floor — attention + shared experts + embedding are always active"; }
-    else { rec = (int64_t)std::llround((size_gb * 1e9 - fixed) / (per_expert * nmoe)) - cfg.n_shared_experts;
-           if (rec < 1) rec = 1; if (rec >= k) rec = k - 1; note = "sized to your active-parameter budget"; }
+    int64_t want = (size_gb >= fullB) ? k
+                 : (int64_t)std::llround((size_gb * 1e9 - fixed) / (per_expert * nmoe)) - cfg.n_shared_experts;
+    int64_t rec = std::max<int64_t>(keff_floor, std::min<int64_t>(k, want));
     std::printf("\n┌─ agamemnon autotune (size) ─────────────────────────────────\n");
     std::printf("│ requested   ~%.0fB active\n", size_gb);
     std::printf("│ full model  %lld experts/token (~%.0fB active)\n", (long long)k, fullB);
-    std::printf("│ minimum     1 expert/token   (~%.0fB active — the floor)\n", floorB);
+    std::printf("│ quality min %lld experts/token (~%.0fB active — below this it degrades badly)\n",
+                (long long)keff_floor, qminB);
     std::printf("├──────────────────────────────────────────────────────────────\n");
-    std::printf("│ → Inkling ~%.0fB   %lld experts/token   %s\n", activeB(rec), (long long)rec, note);
-    if (size_gb < floorB)
-      std::printf("│ note        can't reach ~%.0fB by routing alone — the ~%.0fB floor is fixed;\n"
-                  "│             for smaller, use a lower-bit quant (int2/mixed) too.\n", size_gb, floorB);
+    std::printf("│ → Inkling ~%.0fB active   %lld experts/token\n", activeB(rec), (long long)rec);
+    if (want < keff_floor)
+      std::printf("│ NOTIFY      ~%.0fB would need top-%lld, which wrecks quality — clamped to top-%lld (~%.0fB).\n"
+                  "│             Fewer experts cuts I/O but the experts still STREAM from the %s-GB bank on\n"
+                  "│             disk (active params change every token). For a genuinely smaller/faster model\n"
+                  "│             that fits RAM, QUANTIZE (int2/mixed) — fewer bytes per expert, not fewer experts.\n",
+                  size_gb, (long long)std::max<int64_t>(1, want), (long long)keff_floor, qminB, "550");
     write_tune(tune_out, rec, k);
     if (rec < k) std::printf("│ saved       AGA_TOPK=%lld → applied by chat/serve\n", (long long)rec);
     std::printf("└──────────────────────────────────────────────────────────────\n");
@@ -436,8 +443,13 @@ static int autotune(InferenceEngine& engine, const Tokenizer& tok,
                          verdict = "unreachable even at 1 expert/token — the fixed cost alone is too high"; }
     else { rec = (int64_t)std::llround(keff); proj_ms = tA * (double)k / rec; verdict = "reduce experts/token"; }
   }
+  // Enforce the quality floor: never drop below ~half of k (word-salad territory).
+  // If hitting the target needed fewer than that, the target is out of reach at
+  // acceptable quality — say so and don't persist a quality-wrecking cap.
+  bool quality_capped = false;
+  if (rec < keff_floor) { rec = keff_floor; quality_capped = true; reachable = false; proj_ms = 0.0; }
   const double proj_toks = proj_ms > 0 ? 1000.0 / proj_ms : 0.0;
-  if (rec < k && proj_toks < target * 0.9) reachable = false;
+  if (rec < k && !quality_capped && proj_toks < target * 0.9) reachable = false;
 
   std::printf("\n┌─ agamemnon autotune ────────────────────────────────────────\n");
   std::printf("│ target      %.1f tok/s\n", target);
@@ -453,14 +465,18 @@ static int autotune(InferenceEngine& engine, const Tokenizer& tok,
                 activeB(rec), (long long)rec, proj_toks);
     std::printf("│             %s\n", verdict.c_str());
   }
-  // Persist only a reduction that actually helps reach the target — never
-  // silently drop quality below what the target needs.
+  // Persist only a reduction that actually helps AND keeps quality — never
+  // silently drop below the quality floor.
   write_tune(tune_out, (reachable ? rec : k), k);
   if (rec < k && reachable) std::printf("│ saved       AGA_TOPK=%lld → applied automatically by chat/serve\n", (long long)rec);
   if (!reachable) {
-    std::printf("│ NOTIFY      can't hit %.1f tok/s even at the minimum active size (~%.0fB).\n", target, floorB);
-    std::printf("│             Fastest here ≈ %.2f tok/s. To go faster, shrink what's STREAMED:\n"
-                "│             build int4-fse (lossless, -27%% I/O) and/or int2 / mixed (fits RAM).\n", proj_toks);
+    std::printf("│ NOTIFY      can't hit %.1f tok/s without dropping below top-%lld (~%.0fB), which\n"
+                "│             wrecks quality. Reducing experts cuts I/O but they still STREAM from the\n"
+                "│             disk bank (active params change every token) — that's why it's slow even\n"
+                "│             at a small active size, unlike a dense model that fits RAM.\n"
+                "│             For real speed at quality, shrink the BYTES: build int4-fse (lossless,\n"
+                "│             -27%% I/O) and/or int2 / mixed so the expert bank fits RAM.\n",
+                target, (long long)keff_floor, qminB);
   }
   std::printf("└──────────────────────────────────────────────────────────────\n");
   std::fflush(stdout);
