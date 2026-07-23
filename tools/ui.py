@@ -163,11 +163,13 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
     groups = [
         ("TALK & SERVE", [
             (f"agamemnon chat {rec} [--watch]", "chat REPL; --watch shows the live routing heatmap (or /map)"),
+            ("agamemnon chat autotune --size 10", "size to ~10B active, then chat (an 'Inkling ~10B')"),
             (f"agamemnon serve {rec} --port {port}", "OpenAI-compatible HTTP server"),
         ]),
         ("BENCHMARK & VISUALIZE", [
             (f"agamemnon evaluate {rec} [--max-tokens N]", "perplexity + tok/s + latency + I/O scorecard"),
-            (f"agamemnon autotune {rec} [--target N]", "size experts/token to hit N tok/s (default 5), saved"),
+            ("agamemnon autotune --target 5 [--d]", "size experts/token for 5 tok/s (measured; --d backgrounds)"),
+            ("agamemnon autotune --size 10", "instant: size to ~10B active params (no measurement)"),
             (f"agamemnon inspect {rec} [--heatmap|--net|--layer L]", "neural-net map + experts heatmap in the terminal"),
         ]),
         ("BUILD CHECKPOINTS  (one-time each, from the bf16 source; add --d to detach)", [

@@ -320,13 +320,59 @@ static int evaluate(InferenceEngine& engine, const Tokenizer& tok,
 // (dropping only the lowest-gate-weight experts). Writes AGA_TOPK to `tune_out`
 // so `agamemnon chat/serve` apply it automatically.
 // ---------------------------------------------------------------------------
+// Write the tune result (or a full-precision marker) that chat/serve source.
+static void write_tune(const std::string& path, int64_t rec, int64_t k) {
+  if (path.empty()) return;
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) return;
+  if (rec >= k || rec < 1) std::fprintf(f, "# autotune: full precision (no expert cap)\n");
+  else std::fprintf(f, "AGA_TOPK=%lld\n", (long long)rec);
+  std::fclose(f);
+}
+
 static int autotune(InferenceEngine& engine, const Tokenizer& tok,
-                    double target, const std::string& tune_out) {
+                    double target, double size_gb, const std::string& tune_out) {
   using clock = std::chrono::steady_clock;
   const ModelConfig& cfg = engine.config();
   const int64_t k = cfg.n_active_experts;
   if (k <= 1) {
     std::fprintf(stderr, "[autotune] model runs %lld expert(s)/token — nothing to size.\n", (long long)k);
+    return 0;
+  }
+
+  // Active-parameter model (config only): the expert part scales with experts/tok;
+  // attention + dense + embedding are ALWAYS active (the floor you can't shrink by
+  // routing fewer experts).
+  const double per_expert = 3.0 * cfg.moe_intermediate * cfg.hidden_size;   // w13 + w2
+  const double nmoe = (double)std::max<int64_t>(0, cfg.n_layers - cfg.first_k_dense);
+  const double fixed = (double)cfg.n_layers * 2.0 * cfg.hidden_size * (cfg.q_dim() + cfg.kv_dim())
+                     + (double)cfg.first_k_dense * 3.0 * cfg.dense_intermediate * cfg.hidden_size
+                     + (double)cfg.vocab_size * cfg.hidden_size;
+  auto activeB = [&](int64_t ke) { return (fixed + (double)(ke + cfg.n_shared_experts) * per_expert * nmoe) / 1e9; };
+  const double floorB = activeB(1), fullB = activeB(k);
+
+  // --- size mode: pick experts/token for a target active-parameter budget.
+  // Instant (pure arithmetic, no measurement) — this is how you ask for an
+  // "Inkling ~10B" to chat with.
+  if (size_gb > 0) {
+    int64_t rec; const char* note;
+    if (size_gb >= fullB)      { rec = k; note = "requested size ≥ the full model — keeping all experts"; }
+    else if (size_gb < floorB) { rec = 1; note = "below the floor — attention + shared experts + embedding are always active"; }
+    else { rec = (int64_t)std::llround((size_gb * 1e9 - fixed) / (per_expert * nmoe)) - cfg.n_shared_experts;
+           if (rec < 1) rec = 1; if (rec >= k) rec = k - 1; note = "sized to your active-parameter budget"; }
+    std::printf("\n┌─ agamemnon autotune (size) ─────────────────────────────────\n");
+    std::printf("│ requested   ~%.0fB active\n", size_gb);
+    std::printf("│ full model  %lld experts/token (~%.0fB active)\n", (long long)k, fullB);
+    std::printf("│ minimum     1 expert/token   (~%.0fB active — the floor)\n", floorB);
+    std::printf("├──────────────────────────────────────────────────────────────\n");
+    std::printf("│ → Inkling ~%.0fB   %lld experts/token   %s\n", activeB(rec), (long long)rec, note);
+    if (size_gb < floorB)
+      std::printf("│ note        can't reach ~%.0fB by routing alone — the ~%.0fB floor is fixed;\n"
+                  "│             for smaller, use a lower-bit quant (int2/mixed) too.\n", size_gb, floorB);
+    write_tune(tune_out, rec, k);
+    if (rec < k) std::printf("│ saved       AGA_TOPK=%lld → applied by chat/serve\n", (long long)rec);
+    std::printf("└──────────────────────────────────────────────────────────────\n");
+    std::fflush(stdout);
     return 0;
   }
 
@@ -369,62 +415,53 @@ static int autotune(InferenceEngine& engine, const Tokenizer& tok,
   engine.set_active_reduction(0, 0.0);  // restore full precision
 
   const double Ttar = 1000.0 / target;  // target ms/token
-  int64_t rec = k; double proj_ms = tA; std::string verdict;
+  int64_t rec = k; double proj_ms = tA; std::string verdict; bool reachable = true;
   if (kB < k && tA > 0 && tB > 0 && tA != tB) {
     double b = (tA - tB) / double(k - kB);      // ms per expert
-    double a = tA - b * k;                        // fixed ms (compute/shared)
-    if (b <= 0) { rec = k; verdict = "fewer experts didn't speed up (compute-bound) — keep full precision"; }
+    double a = tA - b * k;                        // fixed ms (compute/shared/attention)
+    if (b <= 0) { rec = k; verdict = "fewer experts didn't speed it up (compute-bound) — keep full precision"; }
     else {
       double keff = (Ttar - a) / b;
-      if (keff >= k)      { rec = k;   verdict = "target already met at full precision"; }
-      else if (keff < 1)  { rec = 1;   verdict = "unreachable even at 1 expert/token — quantize to fit RAM (int2/mixed) or use int4-fse"; }
-      else { rec = (int64_t)std::llround(keff); if (rec >= k) rec = k - 1; if (rec < 1) rec = 1; verdict = "reduce experts/token"; proj_ms = a + b * rec; }
+      if (keff >= k)      { rec = k; verdict = "target already met at full precision"; }
+      else if (keff < 1)  { rec = 1; proj_ms = a + b * 1; reachable = (1000.0 / proj_ms >= target * 0.9);
+                            verdict = "unreachable even at 1 expert/token — the fixed cost alone is too high"; }
+      else { rec = (int64_t)std::llround(keff); if (rec >= k) rec = k - 1; if (rec < 1) rec = 1;
+             proj_ms = a + b * rec; verdict = "reduce experts/token"; }
     }
   } else {  // single usable point → time ∝ experts through the origin
     double toksA = tA > 0 ? 1000.0 / tA : 0.0;
     double keff = toksA > 0 ? k * toksA / target : k;
     if (keff >= k)     { rec = k; verdict = "target already met at full precision"; }
-    else if (keff < 1) { rec = 1; verdict = "unreachable even at 1 expert/token — quantize (int2/mixed) or int4-fse"; }
+    else if (keff < 1) { rec = 1; proj_ms = tA * (double)k / 1; reachable = false;
+                         verdict = "unreachable even at 1 expert/token — the fixed cost alone is too high"; }
     else { rec = (int64_t)std::llround(keff); proj_ms = tA * (double)k / rec; verdict = "reduce experts/token"; }
   }
-
-  // Rough active-parameter estimate (the expert part scales with rec; the rest
-  // — attention, dense layers, embedding — is always active).
-  const double per_expert = 3.0 * cfg.moe_intermediate * cfg.hidden_size;   // w13 + w2
-  const double nmoe = (double)std::max<int64_t>(0, cfg.n_layers - cfg.first_k_dense);
-  const double fixed = (double)cfg.n_layers * 2.0 * cfg.hidden_size * (cfg.q_dim() + cfg.kv_dim())
-                     + (double)cfg.first_k_dense * 3.0 * cfg.dense_intermediate * cfg.hidden_size
-                     + (double)cfg.vocab_size * cfg.hidden_size;
-  auto activeB = [&](int64_t ke) { return (fixed + (double)(ke + cfg.n_shared_experts) * per_expert * nmoe) / 1e9; };
+  const double proj_toks = proj_ms > 0 ? 1000.0 / proj_ms : 0.0;
+  if (rec < k && proj_toks < target * 0.9) reachable = false;
 
   std::printf("\n┌─ agamemnon autotune ────────────────────────────────────────\n");
   std::printf("│ target      %.1f tok/s\n", target);
   std::printf("│ measured    %lld experts/tok → %.2f tok/s   ·   %lld → %.2f tok/s\n",
               (long long)k, tA > 0 ? 1000.0 / tA : 0.0, (long long)kB, tB > 0 ? 1000.0 / tB : 0.0);
-  std::printf("│ trained     %lld experts/token (~%.0fB active)\n", (long long)k, activeB(k));
+  std::printf("│ full model  %lld experts/token (~%.0fB active)\n", (long long)k, activeB(k));
   std::printf("├──────────────────────────────────────────────────────────────\n");
   if (rec >= k) {
-    std::printf("│ recommend   keep all %lld experts/token — %s\n", (long long)k, verdict.c_str());
+    std::printf("│ → Inkling ~%.0fB   keep all %lld experts/token — %s\n",
+                activeB(k), (long long)k, verdict.c_str());
   } else {
-    std::printf("│ recommend   %lld experts/token  (~%.0fB active, ~%.2f tok/s projected)\n",
-                (long long)rec, activeB(rec), proj_ms > 0 ? 1000.0 / proj_ms : 0.0);
+    std::printf("│ → Inkling ~%.0fB   %lld experts/token   (~%.2f tok/s projected)\n",
+                activeB(rec), (long long)rec, proj_toks);
     std::printf("│             %s\n", verdict.c_str());
   }
-  const bool reachable = (rec >= k) || (proj_ms > 0 && 1000.0 / proj_ms >= target * 0.9);
   // Persist only a reduction that actually helps reach the target — never
   // silently drop quality below what the target needs.
-  if (!tune_out.empty()) {
-    FILE* f = std::fopen(tune_out.c_str(), "w");
-    if (f) {
-      if (rec >= k || !reachable) std::fprintf(f, "# autotune: full precision (no expert cap)\n");
-      else std::fprintf(f, "AGA_TOPK=%lld\n", (long long)rec);
-      std::fclose(f);
-    }
-    if (rec < k && reachable) std::printf("│ saved       AGA_TOPK=%lld → applied automatically by chat/serve\n", (long long)rec);
+  write_tune(tune_out, (reachable ? rec : k), k);
+  if (rec < k && reachable) std::printf("│ saved       AGA_TOPK=%lld → applied automatically by chat/serve\n", (long long)rec);
+  if (!reachable) {
+    std::printf("│ NOTIFY      can't hit %.1f tok/s even at the minimum active size (~%.0fB).\n", target, floorB);
+    std::printf("│             Fastest here ≈ %.2f tok/s. To go faster, shrink what's STREAMED:\n"
+                "│             build int4-fse (lossless, -27%% I/O) and/or int2 / mixed (fits RAM).\n", proj_toks);
   }
-  if (!reachable && rec < k)
-    std::printf("│ note        target out of reach by expert count alone — build int4-fse\n"
-                "│             (lossless, -27%% I/O) and/or a smaller quant (int2/mixed).\n");
   std::printf("└──────────────────────────────────────────────────────────────\n");
   std::fflush(stdout);
   return 0;
@@ -440,6 +477,7 @@ static void usage() {
       "  --evaluate         run the benchmark suite (perplexity + throughput scorecard)\n"
       "  --autotune         size experts/token for --target tok/s (writes --tune-out)\n"
       "  --target F         autotune throughput target in tok/s (default 5)\n"
+      "  --size F           autotune to ~F billion active params (instant, no measure)\n"
       "  --profile P        fullspeed | balanced | fullquality (tunes RAM/GPU/prefetch)\n"
       "  --effort F         chat thinking-effort level 0..0.99 (default 0.7)\n"
       "  --max-tokens N     max new tokens (default 128, chat 512)\n"
@@ -463,7 +501,7 @@ int main(int argc, char** argv) {
   GenerationOptions opts;
   opts.max_tokens = 128;
   bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false, do_tune = false;
-  double tune_target = 5.0;
+  double tune_target = 5.0, tune_size = 0.0;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -475,6 +513,7 @@ int main(int argc, char** argv) {
     else if (a == "--evaluate") do_eval = true;
     else if (a == "--autotune") do_tune = true;
     else if (a == "--target") tune_target = std::atof(arg(argc, argv, i));
+    else if (a == "--size") tune_size = std::atof(arg(argc, argv, i));  // target ~B active
     else if (a == "--tune-out") tune_out = arg(argc, argv, i);
     else if (a == "--profile") profile = arg(argc, argv, i);
     else if (a == "--effort") effort = arg(argc, argv, i);
@@ -503,7 +542,7 @@ int main(int argc, char** argv) {
   try {
     auto engine = InferenceEngine::load(model_dir, device);
     auto tok = Tokenizer::load(model_dir, engine->config());
-    if (do_tune) return autotune(*engine, *tok, tune_target, tune_out);
+    if (do_tune) return autotune(*engine, *tok, tune_target, tune_size, tune_out);
     if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);
     if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy
     if (chat) return chat_repl(*engine, *tok, opts, effort, profile, watch);

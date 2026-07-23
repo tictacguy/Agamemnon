@@ -120,14 +120,24 @@ alternative to aggressive quantization. Which wins is workload-dependent:
 to the trained value or unset for no change.
 
 **Dynamic active-expert sizing (`agamemnon autotune`).** You don't have to guess
-the knob: `agamemnon autotune --target 5` measures decode on *your* box at full
-and half experts, fits the (I/O-bound) time ≈ a + b·(experts/token) line, and
-picks the **largest** expert count that still hits your target tok/s — losing the
-least precision (it only drops the lowest-gate-weight experts). It writes the
-result to `.aga-tune`, which `chat`/`serve` then apply automatically. `setup.sh`
-runs it once. If the target is unreachable by expert count alone (e.g. int4 far
-over RAM), it says so and points you to `build int4-fse` / a smaller quant rather
-than silently gutting quality. `--target` sets the goal (default 5 tok/s).
+the knob. Two ways to size the active parameters:
+
+- **By size (instant):** `agamemnon autotune --size 10` picks the experts/token
+  that give **~10B active params** — pure arithmetic from the architecture, no
+  measurement. `agamemnon chat autotune --size 10` sizes then drops you into a
+  chat with, effectively, an **Inkling ~10B** (add `--watch` to watch its brain).
+- **By throughput (measured):** `agamemnon autotune --target 5` measures decode on
+  *your* box at full and half experts, fits the (I/O-bound) time ≈ a + b·(experts/token)
+  line, and keeps the **largest** expert count that still hits your target tok/s —
+  losing the least precision (it drops only the lowest-gate-weight experts).
+  `--d` runs it in the background (survives SSH/VPN drops).
+
+Either writes `.aga-tune`, which `chat`/`serve` apply automatically. It **never
+silently guts quality**: there's a fixed floor (attention + shared experts +
+embedding are always active), so if a target/size is below it — e.g. int4 far
+over RAM can't hit 5 tok/s even at 1 expert/token — it **says so** and points you
+to `build int4-fse` / a smaller quant (int2/mixed) instead. `setup.sh` does *not*
+run it (it can take minutes); it's a command you invoke when you want it.
 
 **What sets decode speed:** whether the active expert set fits in RAM. When it
 does (pick a quantization whose experts fit — that's what `--dtype auto` and the

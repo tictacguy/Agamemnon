@@ -156,17 +156,17 @@ if ls -d "$ROOT"/models/inkling*/config.json >/dev/null 2>&1; then HAVE_MODEL=1;
 [ "$HAVE_MODEL" = 1 ] || ui warn "no checkpoint found — set AGA_SRC=/path/to/inkling to build/run"
 "$AGA" models 2>&1 | while read -r l; do ui note "$l"; done || true
 
-# Size the active experts/token for the throughput target on THIS box (once).
-# Decode is I/O-bound, so fewer experts = less streamed = faster; autotune keeps
-# the most experts that still hit the target (least precision lost) and saves the
-# setting so chat/serve apply it. One-time (skips if already tuned); --tune forces
-# a re-run, --no-tune / AGA_NO_TUNE=1 skips, AGA_TARGET_TOKS sets the target.
-if [ "$HAVE_MODEL" = 1 ] && [ "$NO_TUNE" != 1 ] && { [ ! -f "$ROOT/.aga-tune" ] || [ "$FORCE_TUNE" = 1 ]; }; then
-  ui step "tune" "Sizing active experts for ${TARGET_TOKS} tok/s"
-  ui note "measuring your hardware (one-time; a couple of minutes on large models — --no-tune to skip)"
+# NOTE: autotune is NOT run here — the measured sweep can take minutes on large
+# models and would block the terminal. It's a command you run when you want it:
+#   agamemnon autotune --target 5     (measure; --d to background it)
+#   agamemnon autotune --size 10      (instant: ~10B active, no measurement)
+#   agamemnon chat autotune           (size, then chat — "Inkling ~XXB")
+# `--tune` on setup opts into running it now; otherwise it's just surfaced below.
+if [ "$HAVE_MODEL" = 1 ] && [ "$FORCE_TUNE" = 1 ] && [ "$NO_TUNE" != 1 ]; then
+  ui step "tune" "Sizing active experts for ${TARGET_TOKS} tok/s (you asked with --tune)"
   "$AGA" autotune --target "$TARGET_TOKS" 2>&1 | while read -r l; do ui note "$l"; done || true
-elif [ "$HAVE_MODEL" = 1 ] && [ -f "$ROOT/.aga-tune" ]; then
-  ui ok "active-expert sizing already tuned (.aga-tune) — re-run: agamemnon autotune"
+elif [ -f "$ROOT/.aga-tune" ]; then
+  ui ok "active-expert sizing present (.aga-tune) — chat/serve apply it; re-run: agamemnon autotune"
 fi
 
 # ==========================================================================

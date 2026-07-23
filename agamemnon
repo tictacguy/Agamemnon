@@ -248,11 +248,36 @@ parse_common() {
     esac
   done
   [ -n "$MODEL" ] || MODEL="$(resolve_model "$PROFILE")"
-  # Apply a saved autotune (active-expert sizing for the throughput target) unless
-  # the user set the knobs explicitly. `agamemnon autotune` writes $ROOT/.aga-tune.
+  # Apply a saved autotune (active-expert sizing) unless the user set the knobs
+  # explicitly. `agamemnon autotune` (or `chat autotune`) writes $ROOT/.aga-tune.
   if [ -f "$ROOT/.aga-tune" ] && [ -z "${AGA_TOPK:-}" ] && [ -z "${AGA_TOPP:-}" ]; then
     set -a; . "$ROOT/.aga-tune"; set +a
   fi
+}
+
+# If `autotune` appears among a chat/serve sub-command's args, size the active
+# experts NOW (measured for --target tok/s, or instant for --size B), apply the
+# result, and strip those tokens. Leaves FILTERED_REST for the real command.
+FILTERED_REST=()
+apply_autotune_from_rest() {  # uses PROFILE/MODEL
+  FILTERED_REST=()
+  local want=0 size="" tgt=""
+  set -- ${REST[@]+"${REST[@]}"}
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      autotune)  want=1; shift ;;
+      --size)    size="$2"; shift 2 ;;
+      --target)  tgt="$2"; shift 2 ;;
+      *)         FILTERED_REST+=("$1"); shift ;;
+    esac
+  done
+  [ "$want" = 1 ] || return 0
+  [ -n "$size" ] || [ -n "$tgt" ] || tgt=5
+  echo "agamemnon: autotune — sizing active experts before we start..." >&2
+  unset AGA_TOPK AGA_TOPP
+  AGA_TOPK="" AGA_TOPP="" "$RUN" --model "$MODEL" --profile "$PROFILE" --autotune \
+    ${size:+--size "$size"} ${tgt:+--target "$tgt"} --tune-out "$ROOT/.aga-tune" || true
+  set -a; [ -f "$ROOT/.aga-tune" ] && . "$ROOT/.aga-tune"; set +a
 }
 
 # Symlink `agamemnon` onto PATH so `agamemnon chat fullspeed` works from anywhere.
@@ -271,14 +296,14 @@ do_install() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   chat)
-    ensure_built; parse_common "$@"
-    echo "agamemnon: chat  profile=$PROFILE  model=$MODEL" >&2
-    exec "$RUN" --model "$MODEL" --profile "$PROFILE" --chat ${REST[@]+"${REST[@]}"}
+    ensure_built; parse_common "$@"; apply_autotune_from_rest
+    echo "agamemnon: chat  profile=$PROFILE  model=$MODEL${AGA_TOPK:+  active=top-$AGA_TOPK}" >&2
+    exec "$RUN" --model "$MODEL" --profile "$PROFILE" --chat ${FILTERED_REST[@]+"${FILTERED_REST[@]}"}
     ;;
   serve)
-    ensure_built; parse_common "$@"
-    echo "agamemnon: serve profile=$PROFILE  model=$MODEL" >&2
-    exec "$SERVE" --model "$MODEL" --profile "$PROFILE" ${REST[@]+"${REST[@]}"}
+    ensure_built; parse_common "$@"; apply_autotune_from_rest
+    echo "agamemnon: serve profile=$PROFILE  model=$MODEL${AGA_TOPK:+  active=top-$AGA_TOPK}" >&2
+    exec "$SERVE" --model "$MODEL" --profile "$PROFILE" ${FILTERED_REST[@]+"${FILTERED_REST[@]}"}
     ;;
   evaluate|eval|bench|benchmark)
     ensure_built; parse_common "$@"
@@ -287,13 +312,32 @@ case "$cmd" in
     ;;
   autotune|tune)
     ensure_built; parse_common "$@"
-    TGT=5
+    TGT=""; SIZE=""; DETACH=0
     set -- ${REST[@]+"${REST[@]}"}
-    while [ $# -gt 0 ]; do case "$1" in --target) TGT="$2"; shift 2 ;; *) shift ;; esac; done
-    echo "agamemnon: autotune target=$TGT tok/s  model=$MODEL" >&2
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --target) TGT="$2"; shift 2 ;;
+        --size)   SIZE="$2"; shift 2 ;;
+        --d|--detach) DETACH=1; shift ;;
+        *) shift ;;
+      esac
+    done
+    [ -n "$SIZE" ] || [ -n "$TGT" ] || TGT=5
+    if [ "$DETACH" = 1 ]; then
+      # Background the (slow, measured) tune so a dropped SSH/VPN can't kill it;
+      # chat/serve pick up .aga-tune once it's written.
+      log="$ROOT/autotune.log"; : > "$log"
+      command -v setsid >/dev/null 2>&1 && runner="setsid" || runner="nohup"
+      AGA_TOPK="" AGA_TOPP="" $runner "$RUN" --model "$MODEL" --profile "$PROFILE" --autotune \
+        ${SIZE:+--size "$SIZE"} ${TGT:+--target "$TGT"} --tune-out "$ROOT/.aga-tune" >"$log" 2>&1 </dev/null &
+      echo "agamemnon: autotune running in background (pid $!) — safe to disconnect." >&2
+      echo "  progress:  tail -f $log      then chat/serve apply it automatically." >&2
+      exit 0
+    fi
+    echo "agamemnon: autotune ${SIZE:+size=~${SIZE}B }${TGT:+target=${TGT}tok/s }model=$MODEL" >&2
     # Measure from full precision (ignore any prior saved tune during the sweep).
-    AGA_TOPK="" AGA_TOPP="" exec "$RUN" --model "$MODEL" --profile "$PROFILE" \
-      --autotune --target "$TGT" --tune-out "$ROOT/.aga-tune"
+    AGA_TOPK="" AGA_TOPP="" exec "$RUN" --model "$MODEL" --profile "$PROFILE" --autotune \
+      ${SIZE:+--size "$SIZE"} ${TGT:+--target "$TGT"} --tune-out "$ROOT/.aga-tune"
     ;;
   inspect|viz|heatmap)
     # Visualize MoE expert routing: run a prompt collecting per-expert usage,
@@ -349,9 +393,12 @@ agamemnon — run Inkling locally
   agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
   agamemnon evaluate [PROFILE] [--max-tokens N]   benchmark on your hardware:
                   perplexity + prefill/decode tok/s + latency + I/O scorecard.
-  agamemnon autotune [PROFILE] [--target N]   size experts/token to hit N tok/s
-                  on your box (default 5), keeping the most precision; saved and
-                  applied automatically by chat/serve.
+  agamemnon autotune [PROFILE] [--target N|--size B] [--d]   size experts/token:
+                  --target N tok/s (measured; --d backgrounds it) or --size B for
+                  ~B billion active params (instant). Saved to .aga-tune, applied
+                  automatically by chat/serve.
+  agamemnon chat autotune [--size B|--target N] [--watch]    size active params,
+                  then chat — e.g. `chat autotune --size 10` ≈ an Inkling ~10B.
   agamemnon inspect [PROFILE] [--prompt T] [--heatmap] [--net] [--layer L]
                   visualize the model: neural-network map (themed) + per-layer
                   activity + hottest experts; --heatmap adds the full grid,
