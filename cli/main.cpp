@@ -1,5 +1,6 @@
 // aga-run — load a model and generate from a prompt, streaming to stdout.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -21,6 +23,38 @@
 using namespace aga;
 
 int run_self_check(const std::string& model_dir);  // defined in selfcheck.cpp
+
+// A braille spinner on stderr, shown while the engine loads and prefills (which
+// are otherwise silent once the INFO logs are hidden) — cleared on the first
+// generated token. Active only on a TTY in quiet mode.
+namespace {
+class Spinner {
+ public:
+  Spinner(const char* label, bool active) : active_(active) {
+    if (!active_) return;
+    th_ = std::thread([this, label] {
+      static const char* fr[] = {"⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"};
+      for (int i = 0; !stop_.load(std::memory_order_relaxed); ++i) {
+        std::fprintf(stderr, "\r\033[K\033[38;2;0;159;227m%s\033[0m %s", fr[i % 10], label);
+        std::fflush(stderr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(90));
+      }
+    });
+  }
+  void done() {
+    if (!active_) return;
+    active_ = false;
+    stop_.store(true, std::memory_order_relaxed);
+    if (th_.joinable()) th_.join();
+    std::fprintf(stderr, "\r\033[K"); std::fflush(stderr);
+  }
+  ~Spinner() { done(); }
+ private:
+  std::atomic<bool> stop_{false};
+  std::thread th_;
+  bool active_;
+};
+}  // namespace
 
 // A serving profile is a bundle of runtime knobs; explicit env always wins.
 static void apply_profile(const std::string& profile, std::string& device) {
@@ -54,8 +88,9 @@ static int term_cols() {
 // stdout). Colors via ANSI truecolor; columns auto-binned to the terminal width.
 static void render_live_heatmap(const InferenceEngine& engine) {
   auto grid = engine.expert_heat();
-  // Heat ramp built around #009fe3 (agamemnon accent blue), faint → bright.
-  static const int R[4] = {10, 10, 0, 92}, G[4] = {74, 111, 159, 200}, B[4] = {99, 156, 227, 245};
+  // Thematic depth regions (same as `inspect`): early=teal, middle=blue(#009fe3),
+  // late=violet. Cell HUE = the layer's region; brightness = how hot the expert is.
+  static const int BR[3] = {78, 0, 197}, BG[3] = {201, 159, 134}, BB[3] = {176, 227, 224};
   uint32_t mx = 0; unsigned long long total = 0;
   std::vector<int> moe;
   for (int l = 0; l < (int)grid.size(); ++l) {
@@ -69,23 +104,28 @@ static void render_live_heatmap(const InferenceEngine& engine) {
   const int avail = std::max(8, term_cols() - label_w - 2);
   const int binsz = std::max(1, (nexp + avail - 1) / avail);
   const int ncols = (nexp + binsz - 1) / binsz;
-  auto cell = [&](uint32_t v) -> std::string {
+  auto cell = [&](uint32_t v, int band) -> std::string {
     if (v == 0) return "\033[38;5;236m·\033[0m";
-    double f = std::log1p((double)v) / std::log1p((double)mx);
-    int lv = std::max(1, std::min(4, (int)std::ceil(f * 4)));
+    double f = std::log1p((double)v) / std::log1p((double)mx);   // 0..1
+    double br = 0.45 + 0.55 * f;                                  // min-brightness floor
     char b[48];
-    std::snprintf(b, sizeof b, "\033[38;2;%d;%d;%dm■\033[0m", R[lv-1], G[lv-1], B[lv-1]);
+    std::snprintf(b, sizeof b, "\033[38;2;%d;%d;%dm■\033[0m",
+                  (int)(BR[band] * br), (int)(BG[band] * br), (int)(BB[band] * br));
     return b;
   };
-  std::fprintf(stderr, "\n  expert routing heatmap  (less \033[38;5;236m\xc2\xb7\033[0m");
-  for (int i = 0; i < 4; ++i) std::fprintf(stderr, "\033[38;2;%d;%d;%dm■\033[0m", R[i], G[i], B[i]);
-  std::fprintf(stderr, " more%s)\n", binsz > 1 ? "  — cells binned" : "");
-  for (int l : moe) {
+  std::fprintf(stderr, "\n  expert routing heatmap — depth regions:  ");
+  const char* nm[3] = {"early", "middle", "late"};
+  for (int i = 0; i < 3; ++i)
+    std::fprintf(stderr, "\033[38;2;%d;%d;%dm■\033[0m %s  ", BR[i], BG[i], BB[i], nm[i]);
+  std::fprintf(stderr, "%s\n", binsz > 1 ? " (cells binned; brightness = usage)" : " (brightness = usage)");
+  for (size_t r = 0; r < moe.size(); ++r) {
+    const int l = moe[r];
+    const int band = (int)(3.0 * r / moe.size());  // 0/1/2 by depth position
     std::string row;
     for (int c = 0; c < ncols; ++c) {
       uint32_t v = 0;
       for (int e = c * binsz; e < std::min(nexp, (c + 1) * binsz); ++e) v = std::max(v, grid[l][e]);
-      row += cell(v);
+      row += cell(v, band < 3 ? band : 2);
     }
     std::fprintf(stderr, "  L%-3d %s\n", l, row.c_str());
   }
@@ -105,7 +145,7 @@ static void render_live_heatmap(const InferenceEngine& engine) {
 // ---------------------------------------------------------------------------
 static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
                      const GenerationOptions& opts, const std::string& effort,
-                     const std::string& profile, bool watch) {
+                     const std::string& profile, bool watch, bool quiet) {
   using clock = std::chrono::steady_clock;
   const ModelConfig& cfg = engine.config();
   const int64_t max_ctx = std::min<int64_t>(cfg.max_seq_len, 8192);
@@ -161,25 +201,27 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
 
     // Prefill only the new tokens (prior turns stay in the KV cache).
     auto tp0 = clock::now();
-    feed(ids, /*want_logits=*/true, /*show_prefill=*/true);
+    Spinner think("Inkling is thinking…", quiet && tty);  // spins through prefill
+    feed(ids, /*want_logits=*/true, /*show_prefill=*/false);
     double prefill_s = std::chrono::duration<double>(clock::now() - tp0).count();
     // Protect the hot working set built up so far from eviction by cold streaming.
     engine.pin_hot_experts(engine.expert_stats().capacity * 6 / 10);
 
-    // Stream the reply.
-    std::fprintf(stderr, "Inkling> "); std::fflush(stderr);
-    int gen = 0; std::string reply;
+    // Stream the reply. The spinner clears the moment the first token is ready.
+    int gen = 0; std::string reply; bool first_tok = true;
     auto es0 = engine.expert_stats();  // to report decode expert-I/O below
     auto td0 = clock::now();
     for (int step = 0; step < opts.max_tokens; ++step) {
       int next = sampler.sample(logits.data(), cfg.vocab_size, history);
       if (is_stop(next)) break;
       std::string piece = tok.decode_token(next);
+      if (first_tok) { think.done(); std::fprintf(stderr, "Inkling> "); std::fflush(stderr); first_tok = false; }
       std::fputs(piece.c_str(), stdout); std::fflush(stdout);
       reply += piece; history.push_back(next); ++gen;
       if (engine.position() >= engine.max_context() - 1) break;
       engine.forward(next, logits.data());
     }
+    think.done();  // if we produced no tokens (immediate stop), clear the spinner
     double decode_s = std::chrono::duration<double>(clock::now() - td0).count();
     // Close the assistant turn in the KV cache so the next turn is well-formed.
     { std::vector<int> close = tok.encode("<|end_message|><|content_model_end_sampling|>", false);
@@ -490,6 +532,8 @@ static void usage() {
       "  --prompt TEXT      one-shot prompt text\n"
       "  --chat             interactive multi-turn chat REPL (streams + per-turn stats)\n"
       "  --watch            in chat, show the live expert routing heatmap each turn\n"
+      "  --quiet / -q       hide the INFO logs; show a spinner until the first token\n"
+      "  --verbose / -v     keep the INFO startup + resource-plan logs\n"
       "  --evaluate         run the benchmark suite (perplexity + throughput scorecard)\n"
       "  --autotune         size experts/token for --target tok/s (writes --tune-out)\n"
       "  --target F         autotune throughput target in tok/s (default 5)\n"
@@ -518,6 +562,7 @@ int main(int argc, char** argv) {
   opts.max_tokens = 128;
   bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false, do_tune = false;
   double tune_target = 5.0, tune_size = 0.0;
+  int quiet_flag = -1;  // -1 = auto (quiet on a TTY), 0 = verbose, 1 = quiet
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -526,6 +571,8 @@ int main(int argc, char** argv) {
     else if (a == "--prompt") prompt = arg(argc, argv, i);
     else if (a == "--chat") chat = true;
     else if (a == "--watch") watch = true;  // live routing heatmap in chat
+    else if (a == "--quiet" || a == "-q") quiet_flag = 1;   // hide INFO logs + spinner
+    else if (a == "--verbose" || a == "-v") quiet_flag = 0;  // keep the INFO logs
     else if (a == "--evaluate") do_eval = true;
     else if (a == "--autotune") do_tune = true;
     else if (a == "--target") tune_target = std::atof(arg(argc, argv, i));
@@ -555,13 +602,22 @@ int main(int argc, char** argv) {
   if (chat && !max_tokens_set) opts.max_tokens = 512;  // longer replies by default in chat
   if (do_eval && !max_tokens_set) opts.max_tokens = 64;  // modest decode run for the benchmark
 
+  // Quiet by default on an interactive terminal (hide the INFO startup logs and
+  // show a spinner); --verbose keeps them; AGA_LOG_LEVEL still overrides.
+  const bool tty_err = isatty(fileno(stderr));
+  const bool quiet = quiet_flag == 1 || (quiet_flag == -1 && tty_err && !std::getenv("AGA_LOG_LEVEL"));
+  if (quiet) set_log_level(LogLevel::Warn);
+
   try {
-    auto engine = InferenceEngine::load(model_dir, device);
-    auto tok = Tokenizer::load(model_dir, engine->config());
+    std::unique_ptr<InferenceEngine> engine;
+    std::unique_ptr<Tokenizer> tok;
+    { Spinner sp("loading Inkling…", quiet && tty_err);
+      engine = InferenceEngine::load(model_dir, device);
+      tok = Tokenizer::load(model_dir, engine->config()); }
     if (do_tune) return autotune(*engine, *tok, tune_target, tune_size, tune_out);
     if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);
     if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy
-    if (chat) return chat_repl(*engine, *tok, opts, effort, profile, watch);
+    if (chat) return chat_repl(*engine, *tok, opts, effort, profile, watch, quiet);
 
     std::vector<int> prompt_ids;
     if (!token_ids.empty()) {  // raw ids, bypass tokenizer (exact reference debugging)
@@ -570,14 +626,17 @@ int main(int argc, char** argv) {
     } else {
       prompt_ids = tok->encode(prompt, opts.add_bos);
     }
-    std::fprintf(stderr, "[aga] prompt: %zu tokens\n", prompt_ids.size());
+    if (!quiet) std::fprintf(stderr, "[aga] prompt: %zu tokens\n", prompt_ids.size());
 
     auto t0 = std::chrono::steady_clock::now();
-    auto result = generate(*engine, *tok, prompt_ids, opts, [](const std::string& piece) {
+    Spinner think("Inkling is thinking…", quiet && tty_err);
+    auto result = generate(*engine, *tok, prompt_ids, opts, [&](const std::string& piece) {
+      think.done();  // clear the spinner on the first streamed token
       std::fputs(piece.c_str(), stdout);
       std::fflush(stdout);
       return true;
     });
+    think.done();
     auto t1 = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(t1 - t0).count();
 

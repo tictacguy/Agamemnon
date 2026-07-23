@@ -231,6 +231,12 @@ def render_network(cfg, freq):
         print("  " + "".join(SPARK[int(concentration(l) * (len(SPARK) - 1))] for l in moe))
 
 
+def _shade(hexc, frac):
+    """Scale a hex colour by brightness frac in [0,1] (min-floor for visibility)."""
+    r = int(hexc[1:3], 16); g = int(hexc[3:5], 16); b = int(hexc[5:7], 16)
+    s = 0.45 + 0.55 * max(0.0, min(1.0, frac))
+    return f"#{int(r*s):02x}{int(g*s):02x}{int(b*s):02x}"
+
 def render_heatmap(cfg, freq, vmax):
     nexp = cfg["n_experts"] or (1 + max((max(m) for m in freq.values() if m), default=0))
     layers = sorted(l for l in freq if freq[l])
@@ -240,30 +246,29 @@ def render_heatmap(cfg, freq, vmax):
     ncols = math.ceil(nexp / binsz)
     if _RICH:
         console.print()
-        console.print(Rule(Text(" expert activation heatmap ", style=f"bold {ACCENT}"),
+        console.print(Rule(Text(" expert activation heatmap — depth regions ", style=f"bold {ACCENT}"),
                            style=ACCENT, align="left"))
-        legend = Text("  less ", style="dim"); legend.append("·", style=EMPTY)
-        for c in RAMP: legend.append("■", style=c)
-        legend.append(" more", style="dim")
-        if binsz > 1: legend.append(f"   ({binsz} experts/cell)", style="dim")
+        legend = Text("  ")
+        for hexc, name in BANDS:
+            legend.append("■ ", style=hexc); legend.append(name.split(" ")[0] + "  ", style="dim")
+        legend.append(f"  (brightness = usage{f'; {binsz} experts/cell' if binsz > 1 else ''})", style="dim")
         console.print(legend)
     else:
         print("== expert activation heatmap ==")
-    for l in layers:
+    for i, l in enumerate(layers):
         m = freq[l]
-        cells = []
-        for c in range(ncols):
-            lo, hi = c * binsz, min(nexp, (c + 1) * binsz)
-            v = max((m.get(e, 0) for e in range(lo, hi)), default=0)
-            lv = level(v, vmax)
-            cells.append(("■" if lv else "·", RAMP[lv - 1] if lv else EMPTY))
+        hexc = BANDS[band_index(i / max(1, len(layers) - 1))][0]
         if _RICH:
             row = Text(f"L{l}".rjust(label_w) + " ", style=STEEL)
-            for ch, st in cells: row.append(ch, style=st)
+            for c in range(ncols):
+                lo, hi = c * binsz, min(nexp, (c + 1) * binsz)
+                v = max((m.get(e, 0) for e in range(lo, hi)), default=0)
+                lv = level(v, vmax)
+                row.append("■" if lv else "·", style=_shade(hexc, lv / 4.0) if lv else EMPTY)
             console.print(row)
         else:
-            print(f"L{l}".rjust(label_w) + " " + "".join(
-                (ASCII_RAMP[-1] if st != EMPTY else "·") for _, st in cells))
+            cells = "".join(ASCII_RAMP[-1] if level(max((m.get(e,0) for e in range(c*binsz,min(nexp,(c+1)*binsz))), default=0), vmax) else "·" for c in range(ncols))
+            print(f"L{l}".rjust(label_w) + " " + cells)
 
 
 def render_hottest(freq, top_n):

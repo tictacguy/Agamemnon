@@ -238,9 +238,14 @@ Flags: `--heatmap` adds the full GitHub-style layers×experts grid (the big one)
 re-renders a saved `--freq-out` dump without re-running. A high hot-tail share is
 the signal that `agamemnon build mixed` will pay off.
 
-**Live during chat:** `agamemnon chat --watch` redraws a compact routing heatmap
-(same `#009fe3` palette) after every turn — or type `/map` any time — so you watch
-the schema *evolve* as the conversation grows.
+**Live during chat:** `agamemnon chat --watch` redraws the full layers×experts
+routing heatmap after every turn — or type `/map` any time — coloured by **depth
+region** (early = teal, middle = blue `#009fe3`, late = violet), so you watch the
+schema *evolve* as the conversation grows.
+
+**Quiet by default.** On a terminal the INFO/resource-plan logs are hidden and a
+`⠋` spinner shows until the first token; add `--verbose` (`-v`) to any command to
+see them (`--quiet`/`-q` forces them off; piping to a file keeps full logs).
 
 **There is no conversion step** — the engine reads Inkling's native
 `config.json` + `*.safetensors` directly and streams the experts from disk. A

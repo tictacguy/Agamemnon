@@ -408,6 +408,10 @@ agamemnon — run Inkling locally
   agamemnon setup             interactive wizard (build, get model, quantize).
   agamemnon install           symlink 'agamemnon' onto your PATH.
 
+Logs: hidden by default on a terminal (a spinner shows until the first token).
+      Add --verbose (or -v) to any command to see the INFO/resource-plan logs;
+      --quiet (-q) forces them off. AGA_LOG_LEVEL still overrides.
+
 PROFILE (positional): fullspeed (int2/mixed, fits RAM, fastest) |
         balanced (int4, prefers FSE, default) | fullquality (bf16, max precision).
         e.g.  agamemnon chat fullspeed

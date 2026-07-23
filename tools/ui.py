@@ -160,51 +160,58 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
     """The command cheat-sheet printed at the end of setup: every `agamemnon`
     command grouped with a one-line description, so the user drives it directly."""
     port = int(port)
+    # Each entry: (command, what it does, key options explained). Grouped by intent,
+    # detailed but focused — one block per thing you'd actually want to do.
     groups = [
-        ("TALK & SERVE", [
-            (f"agamemnon chat {rec} [--watch]", "chat REPL; --watch shows the live routing heatmap (or /map)"),
-            ("agamemnon chat autotune --size 10", "size to ~10B active, then chat (an 'Inkling ~10B')"),
-            (f"agamemnon serve {rec} --port {port}", "OpenAI-compatible HTTP server"),
+        ("CHAT & SERVE", [
+            ("agamemnon chat", "talk to Inkling in the terminal (streams the reply + per-turn stats)",
+             "profile: balanced | fullspeed | fullquality   ·   --watch: live expert heatmap each turn (or /map)"),
+            (f"agamemnon serve --port {port}", "run it as an OpenAI-compatible HTTP API",
+             "point any OpenAI client at http://localhost:%d/v1" % port),
         ]),
-        ("BENCHMARK & VISUALIZE", [
-            (f"agamemnon evaluate {rec} [--max-tokens N]", "perplexity + tok/s + latency + I/O scorecard"),
-            ("agamemnon autotune --target 5 [--d]", "size experts/token for 5 tok/s (measured; --d backgrounds)"),
-            ("agamemnon autotune --size 10", "instant: size to ~10B active params (no measurement)"),
-            (f"agamemnon inspect {rec} [--heatmap|--net|--layer L]", "neural-net map + experts heatmap in the terminal"),
+        ("RUN A SMALLER / FASTER INKLING", [
+            ("agamemnon chat autotune --size 10", "chat with ~10B active params (sizes the experts first)",
+             "--size B = ~B billion active (instant) · --target N = size for N tok/s (measured)"),
+            ("agamemnon autotune --target 5", "find the experts/token that hit a speed target on your box",
+             "measured; saved to .aga-tune and auto-applied by chat/serve · --d runs it in the background"),
         ]),
-        ("BUILD CHECKPOINTS  (one-time each, from the bf16 source; add --d to detach)", [
-            ("agamemnon build int4 [--d]", "~4x smaller, fast integer kernel — the balanced default"),
-            ("agamemnon build int4-fse", "int4 + lossless rANS — ~27% less disk I/O, bit-identical"),
-            ("agamemnon build int2 | int8 | vq2 | auto", "other widths (int8-fse/int2-fse also work)"),
-            ("agamemnon build mixed", "hot int4 / cold int2, activation-aware — best at fullspeed"),
+        ("MEASURE & LOOK INSIDE", [
+            ("agamemnon evaluate", "benchmark on your hardware: perplexity + prefill/decode tok/s + latency + expert-I/O",
+             "--max-tokens N sets the decode length"),
+            ("agamemnon inspect", "visualize the model: neural-net map + thematic per-layer activity + hottest experts",
+             "--heatmap: full layers×experts grid · --net: map only · --layer L: zoom one layer"),
         ]),
-        ("INSPECT & MANAGE", [
-            ("agamemnon models", "list local checkpoints (size + kind)"),
-            ("agamemnon install", "put agamemnon on your PATH"),
-            ("agamemnon --help", "full command reference"),
+        ("BUILD CHECKPOINTS  (one-time, from the bf16 source)", [
+            ("agamemnon build int4", "the balanced default — ~4x smaller, fast integer kernel",
+             "add --d to run detached (survives SSH/VPN drop)"),
+            ("agamemnon build int4-fse", "int4 + lossless rANS: ~27% less disk I/O, bit-identical output", ""),
+            ("agamemnon build int2 | mixed", "smaller — fit the expert bank in RAM (mixed = hot int4 / cold int2)",
+             "also: int8, vq2, auto, and the *-fse variants"),
         ]),
-        ("TUNE  (env vars; compare with `agamemnon evaluate`)", [
-            ("AGA_TOPK=3 agamemnon chat", "run 3 experts/token (~20B active) — less disk I/O"),
-            ("AGA_SPEC=1 agamemnon chat", "speculative decode (helps only I/O-bound + repetitive)"),
-            ("AGA_GPU=1  agamemnon serve", "offload experts to the GPU (CUDA build)"),
+        ("MANAGE", [
+            ("agamemnon models", "list local checkpoints (size + kind)", ""),
+            ("agamemnon install / --help", "put agamemnon on PATH · full reference", ""),
         ]),
     ]
+    footer = ("logs are hidden by default (spinner until first token) — add --verbose to show them.  "
+              "env knobs: AGA_TOPK=3 (fewer experts) · AGA_SPEC=1 (speculative) · AGA_GPU=1 (offload, CUDA build).")
     if _HAVE_RICH:
         console.print()
-        console.print(Rule(Text(" agamemnon is ready — run any of these ", style="bold green"),
-                           style="green", align="left"))
-        console.print(f"  [dim]profile:[/dim] [bold]fullspeed[/bold] (fastest) · "
-                      f"[bold]balanced[/bold] (default) · [bold]fullquality[/bold] (bf16)   "
-                      f"[dim]recommended for you:[/dim] [bold {GOLD}]{rec}[/bold {GOLD}]")
+        console.print(Rule(Text(" agamemnon is ready ", style="bold green"), style="green", align="left"))
+        console.print(f"  [dim]profiles:[/dim] [bold]fullspeed[/bold] fastest · "
+                      f"[bold]balanced[/bold] default · [bold]fullquality[/bold] bf16    "
+                      f"[dim]best for your box:[/dim] [bold {GOLD}]{rec}[/bold {GOLD}]")
         if have_model != "1":
-            console.print("  [yellow]![/yellow] no model yet — set [bold]AGA_SRC=/path/to/inkling[/bold] "
-                          "(HF checkpoint), then `agamemnon build int4`")
+            console.print("  [yellow]![/yellow] no model yet — set [bold]AGA_SRC=/path/to/inkling[/bold], "
+                          "then `agamemnon build int4`")
         for title, rows in groups:
             console.print(f"\n  [bold {GOLD}]{title}[/bold {GOLD}]")
-            w = max(len(c) for c, _ in rows)
-            for cmd, desc in rows:
-                console.print(f"    [bold]{cmd.ljust(w)}[/bold]   [dim]{desc}[/dim]")
-        console.print(f"\n  [dim]model:[/dim] {model}")
+            for cmd, desc, opts in rows:
+                console.print(f"    [bold]{cmd}[/bold]  [dim]—[/dim] {desc}")
+                if opts:
+                    console.print(f"        [dim]{opts}[/dim]")
+        console.print(f"\n  [dim]{footer}[/dim]")
+        console.print(f"  [dim]model:[/dim] {model}")
         console.print()
     else:
         print("\n=== agamemnon is ready — run any of these ===")
@@ -213,9 +220,11 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
             print("! no model yet — set AGA_SRC=/path/to/inkling, then: agamemnon build int4")
         for title, rows in groups:
             print(f"\n{title}")
-            for cmd, desc in rows:
-                print(f"  {cmd}\n      {desc}")
-        print(f"\nmodel: {model}\n")
+            for cmd, desc, opts in rows:
+                print(f"  {cmd}  — {desc}")
+                if opts:
+                    print(f"      {opts}")
+        print(f"\n{footer}\nmodel: {model}\n")
 
 
 def cmd_done(fast_dir, port, quality_dir=""):
