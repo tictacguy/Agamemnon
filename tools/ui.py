@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ui.py — terminal UI for the agamemnon setup wizard (rich + rich-pixels).
 
-Renders assets/agamemnon.png as Unicode half-block "pixels" (▀/▄ + ANSI color)
+Renders assets/agamemnon.jpg as Unicode half-block "pixels" (▀/▄ + ANSI color)
 plus styled banners, step headers and status lines. setup.sh shells out to the
 subcommands here; if rich / rich-pixels / Pillow are missing it degrades to plain
 text so the wizard still runs.
@@ -22,7 +22,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGE = os.path.join(ROOT, "assets", "agamemnon.png")
+IMAGE = os.path.join(ROOT, "assets", "agamemnon.jpg")
 
 try:
     from rich.console import Console
@@ -71,7 +71,7 @@ def cmd_splash():
         console.print(art)  # left-aligned
     title = Text()
     title.append("A G A M E M N O N\n", style=f"bold {GOLD}")
-    title.append("run Inkling — 975B params, 41B active — on a server you can afford",
+    title.append("run Inkling — 975B params — on a server you can afford",
                  style=f"italic {STEEL}")
     console.print(title)  # left-aligned, under the image
     console.print()
@@ -165,7 +165,7 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
     groups = [
         ("CHAT & SERVE", [
             ("agamemnon chat", "talk to Inkling in the terminal (streams the reply + per-turn stats)",
-             "profile: balanced | fullspeed | fullquality   ·   --watch: live expert heatmap each turn (or /map)"),
+             "profile: balanced | fullspeed | fullquality   ·   or a checkpoint: `chat int4`   ·   --watch: live heatmap"),
             (f"agamemnon serve --port {port}", "run it as an OpenAI-compatible HTTP API",
              "point any OpenAI client at http://localhost:%d/v1" % port),
         ]),
@@ -189,7 +189,8 @@ def cmd_card(model, port, rec="balanced", have_model="1"):
              "also: int8, vq2, auto, and the *-fse variants"),
         ]),
         ("MANAGE", [
-            ("agamemnon models", "list local checkpoints (size + kind)", ""),
+            ("agamemnon models", "list local checkpoints (size + kind; flags incomplete builds)", ""),
+            ("agamemnon rm int4-fse", "delete a checkpoint by name (frees disk; confirms first)", ""),
             ("agamemnon install / --help", "put agamemnon on PATH · full reference", ""),
         ]),
     ]

@@ -180,11 +180,46 @@ do_models() {
     printf '  %-28s %8s   %s\n' "$(basename "$d")" "${sz:-?}" "$kind" >&2
   done
   [ "$found" = 1 ] || echo "  (no local checkpoints yet — 'agamemnon build int4')" >&2
+  # Flag interrupted builds (leftover .partial dirs) — delete with 'agamemnon rm'.
+  for d in "$ROOT"/models/*.partial; do
+    [ -d "$d" ] && printf '  %-28s %8s   %s\n' "$(basename "$d")" "?" "⚠ incomplete build — 'agamemnon rm $(basename "${d%.partial}")'" >&2
+  done
   if [ -n "$bf16" ] && [ -f "$bf16/config.json" ]; then
     echo "bf16 source: $bf16" >&2
   else
     echo "bf16 source: not found (set AGA_SRC=DIR, or 'agamemnon setup' to download)" >&2
   fi
+}
+
+# Resolve a checkpoint NAME (int4, int4-fse, mixed, …), a models/ subdir, or a
+# path to a servable checkpoint dir (has config.json). Echoes the dir, or nothing.
+resolve_ckpt() {  # $1 = name | path
+  local n="$1" cand
+  for cand in "$n" "$ROOT/models/$n" "$ROOT/models/inkling-$n"; do
+    [ -n "$cand" ] && [ -f "$cand/config.json" ] && { echo "$cand"; return 0; }
+  done
+  return 1
+}
+
+# `agamemnon rm NAME` — delete a checkpoint under models/ (name or inkling-NAME),
+# including a leftover .partial from an interrupted build. Confirms unless AGA_YES.
+do_rm() {
+  local t="${1:-}"
+  [ -n "$t" ] || die "usage: agamemnon rm <checkpoint>   (e.g. int4-fse; see 'agamemnon models')"
+  local dir="" cand
+  for cand in "$ROOT/models/$t" "$ROOT/models/inkling-$t" \
+              "$ROOT/models/$t.partial" "$ROOT/models/inkling-$t.partial"; do
+    [ -d "$cand" ] && { dir="$cand"; break; }
+  done
+  [ -n "$dir" ] || die "no checkpoint '$t' under $ROOT/models (see 'agamemnon models')"
+  local sz; sz="$(du -sh "$dir" 2>/dev/null | awk '{print $1}')"
+  if [ "${AGA_YES:-0}" != "1" ]; then
+    printf "agamemnon: delete '%s' (%s)? [y/N] " "$dir" "${sz:-?}" >&2
+    read -r ans </dev/tty || ans=n
+    case "$ans" in y|Y|yes|YES) ;; *) echo "agamemnon: cancelled" >&2; return 0 ;; esac
+  fi
+  rm -rf "$dir" "$dir.partial"
+  echo "agamemnon: removed $dir" >&2
 }
 
 # Resolve a model dir for a profile if the user didn't pass --model. Each profile
@@ -243,8 +278,10 @@ parse_common() {
     case "$1" in
       fullspeed|balanced|fullquality) PROFILE="$1"; shift ;;
       --profile) PROFILE="$2"; shift 2 ;;
-      --model)   MODEL="$2";   shift 2 ;;
-      *)         REST+=("$1"); shift ;;
+      # --model accepts a short name (int4, int4-fse, mixed…), a models/ subdir, or a path.
+      --model)   MODEL="$(resolve_ckpt "$2" 2>/dev/null || echo "$2")"; shift 2 ;;
+      # A positional that names an existing checkpoint scopes to it (e.g. `chat int4-fse`).
+      *)         if m="$(resolve_ckpt "$1" 2>/dev/null)"; then MODEL="$m"; else REST+=("$1"); fi; shift ;;
     esac
   done
   [ -n "$MODEL" ] || MODEL="$(resolve_model "$PROFILE")"
@@ -377,6 +414,9 @@ case "$cmd" in
   models|ls)
     do_models
     ;;
+  rm|delete|remove)
+    do_rm "$@"
+    ;;
   setup)
     exec "$ROOT/setup.sh" "$@"
     ;;
@@ -405,6 +445,7 @@ agamemnon — run Inkling locally
                   --net shows only the network, --layer L zooms one layer.
   agamemnon build TARGET      build a checkpoint (see targets below).
   agamemnon models            list local checkpoints (size + kind).
+  agamemnon rm NAME           delete a checkpoint (e.g. int4-fse; frees disk).
   agamemnon setup             interactive wizard (build, get model, quantize).
   agamemnon install           symlink 'agamemnon' onto your PATH.
 
@@ -415,6 +456,11 @@ Logs: hidden by default on a terminal (a spinner shows until the first token).
 PROFILE (positional): fullspeed (int2/mixed, fits RAM, fastest) |
         balanced (int4, prefers FSE, default) | fullquality (bf16, max precision).
         e.g.  agamemnon chat fullspeed
+
+SCOPE A CHECKPOINT: pass a checkpoint name where a profile goes, or --model NAME,
+        to use one specific checkpoint (name = int4 | int4-fse | int2 | mixed | …,
+        a models/ subdir, or a path).  e.g.  agamemnon chat int4      (uses
+        models/inkling-int4)   ·   agamemnon chat --model /path/to/ckpt
 
 BUILD TARGET:
         int8 | int4 | int2 | vq2 | auto     quantize the experts to that width

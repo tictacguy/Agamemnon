@@ -16,6 +16,7 @@
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "aga/json.hpp"
 #include "aga/rans.hpp"
@@ -114,9 +115,47 @@ static void pack_shard(const std::string& in, const std::string& out) {
   write_all(out, outbuf.data(), outbuf.size());
 }
 
+// Recursively delete a path (file or directory).
+static void rm_rf(const std::string& p) {
+  DIR* d = opendir(p.c_str());
+  if (d) {
+    struct dirent* e;
+    while ((e = readdir(d))) {
+      std::string n = e->d_name;
+      if (n != "." && n != "..") rm_rf(p + "/" + n);
+    }
+    closedir(d);
+    rmdir(p.c_str());
+  } else {
+    unlink(p.c_str());
+  }
+}
+
+// Recursively copy a directory verbatim (used for the tokenizer subdir etc.).
+static void copy_tree(const std::string& src, const std::string& dst) {
+  mkdir(dst.c_str(), 0755);
+  DIR* d = opendir(src.c_str());
+  if (!d) return;
+  struct dirent* e;
+  while ((e = readdir(d))) {
+    std::string n = e->d_name;
+    if (n == "." || n == "..") continue;
+    std::string s = src + "/" + n, t = dst + "/" + n;
+    struct stat st{};
+    if (stat(s.c_str(), &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) copy_tree(s, t);
+    else if (S_ISREG(st.st_mode)) { auto b = read_file(s); write_all(t, b.data(), b.size()); }
+  }
+  closedir(d);
+}
+
 int main(int argc, char** argv) {
   if (argc < 3) { std::fprintf(stderr, "usage: aga-fse-pack IN_DIR OUT_DIR\n"); return 2; }
-  std::string in = argv[1], out = argv[2];
+  std::string in = argv[1], real_out = argv[2];
+  // Pack into a .partial dir and rename on success, so an interrupted pack (e.g.
+  // an SSH/VPN drop) never leaves a half-written checkpoint that looks valid.
+  std::string out = real_out + ".partial";
+  rm_rf(out);
   mkdir(out.c_str(), 0755);
 
   DIR* d = opendir(in.c_str());
@@ -130,9 +169,14 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "  packed %s\r", n.c_str());
       ++shards;
     } else if (n != "." && n != "..") {
-      // copy sidecars (config.json, tokenizer, chat_template, tiktoken/…)
+      // Copy sidecars verbatim — config.json, chat_template, AND subdirectories
+      // like tiktoken/ where the tokenizer lives (previously skipped → byte
+      // tokenizer fallback + broken loads).
       struct stat stt{};
-      if (stat((in + "/" + n).c_str(), &stt) == 0 && S_ISREG(stt.st_mode)) {
+      if (stat((in + "/" + n).c_str(), &stt) != 0) continue;
+      if (S_ISDIR(stt.st_mode)) {
+        copy_tree(in + "/" + n, out + "/" + n);
+      } else if (S_ISREG(stt.st_mode)) {
         std::vector<uint8_t> b = read_file(in + "/" + n);
         write_all(out + "/" + n, b.data(), b.size());
       }
@@ -147,6 +191,13 @@ int main(int argc, char** argv) {
   q["fse"] = (int64_t)1;
   std::string qs = q.dump();
   write_all(out + "/quant.json", qs.data(), qs.size());
-  std::fprintf(stderr, "aga-fse-pack: %d shards -> %s (experts rANS-compressed)\n", shards, out.c_str());
+
+  // Finalize atomically: only now does the real output dir appear complete.
+  rm_rf(real_out);
+  if (rename(out.c_str(), real_out.c_str()) != 0) {
+    std::fprintf(stderr, "aga-fse-pack: could not finalize %s (rename failed)\n", real_out.c_str());
+    return 1;
+  }
+  std::fprintf(stderr, "aga-fse-pack: %d shards -> %s (experts rANS-compressed)\n", shards, real_out.c_str());
   return 0;
 }
