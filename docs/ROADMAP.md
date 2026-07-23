@@ -148,21 +148,31 @@ whole bank, so you want as many resident as fit + fast streaming for the rest.)
 - [x] **I/O telemetry**: decode p50/p90/p99 latency + cold-load tail detector,
       expert hit %, loads/token, GB/MB streamed per token — shows whether decode
       stalls on cold reads and whether prefetch overlaps.
-- [ ] **io_uring async expert reader** (Linux): batch a layer's missed experts into
-      one `io_uring_enter` (`IOSQE_ASYNC`), many reads in flight, wait lazily per
-      expert — the lever that makes int4 decode fast at a small resident footprint
-      vs synchronous mmap faults. Build on a **pread-into-slab** expert cache (drop
-      mmap for experts: pread → reusable slab → `fadvise(DONTNEED)`, RSS bounded to
-      a chosen cache size).
+- [x] **io_uring async expert reader** (Linux): the background prefetcher's warm
+      path (`MmapFile::warm`) now keeps up to 16 reads in flight per thread via a
+      per-thread `io_uring` (each read tagged with its buffer, so a buffer is only
+      reused once its read completes) — the device sees a deep queue and pipelines
+      the reads instead of the serial 1 MiB `pread` loop. Optional + guarded:
+      CMake `find_library(uring)` sets `AGA_HAVE_URING` (Linux only); absent →
+      pread fallback; `AGA_NO_URING` forces the fallback at runtime. Syntax-checked
+      against the liburing API; **runtime perf to be validated on the x86 target**
+      (can't be exercised on the ARM/macOS dev box). Next: extend to a
+      **pread-into-slab** expert cache so the whole expert path drops mmap faults.
 - [x] **FSE (rANS) compression of int4 experts** (`aga-fse-pack`): an order-0 rANS
       byte coder losslessly shrinks the routed-expert int4 bytes (~1.37x, near the
       white-nibble entropy floor), so ~27% fewer bytes stream off disk. Experts
-      decode into a bounded LRU **slab pool** in the ExpertManager on acquire
-      (shared experts + scales stay raw). Verified **bit-identical** to plain int4;
+      decode into a bounded **slab pool** in the ExpertManager — evicted
+      frequency-aware (LFU primary, recency tiebreak, matching the resident tier),
+      with a recency guard so a same-token decode never frees an entry still held
+      by the compute path (`g_w`). The background
+      prefetcher now pre-decodes predicted experts into the slab (rANS off the
+      per-token critical path; it only *fills* spare capacity and never evicts, so
+      it can't invalidate a slab entry the compute thread is reading — ASAN-clean
+      under forced eviction + 12 prefetch threads). Shared experts + scales stay
+      raw. Verified **bit-identical** to plain int4;
       GPU offload auto-disabled under FSE (slab pointers aren't stable).
       `agamemnon chat balanced` prefers an `inkling-int4-fse` checkpoint if present.
-      Still pending: an **io_uring async fill** of the compressed reads (Linux) so
-      the decode overlaps compute (today the slab decode is on the acquire path).
+      The compressed reads ride the same io_uring warm path as plain int4.
 - [ ] **O_DIRECT + coalesced reads + multi-drive split/mirror**; **o200k
       backtracking pretokenizer** (byte-exact tiktoken, no regex engine).
 
@@ -184,7 +194,20 @@ whole bank, so you want as many resident as fit + fast streaming for the rest.)
 
 ## Backlog / research
 
-- Speculative decoding; draft-model integration
+- [x] **Speculative decoding (prompt-lookup + batched verify)**: draft a short
+      continuation from the context (most-recent n-gram match, no draft model),
+      then verify it in ONE expert-major batched pass (`forward_batch_logits`) so
+      K+1 tokens of decode share a single round of expert I/O — the win on an
+      I/O-bound MoE. Exact: a draft is accepted only when it equals the token the
+      model samples at that position (verified against a copy, since the sampler
+      mutates), so output is bit-identical to plain decode for greedy and
+      distribution-identical for sampling (verified). KV cursor rewinds on a
+      partial reject; an EMA throttle pauses drafting when acceptance drops (a
+      rejected draft still streams its experts), re-probing periodically. Gated on
+      int4 experts + no short-conv state (`spec_capable()`); `AGA_NO_SPEC` /
+      `AGA_SPEC_K` tune it. Next: an actual draft model for free-form prose (where
+      prompt-lookup rarely fires).
+- Draft-model integration (small model proposes; Inkling verifies batched)
 - Compression-aware loading (decompress on the copy path)
 - Expert routing analytics + prefetch prediction from learned patterns
 - Exact per-model chat templates loaded from `tokenizer_config.json`

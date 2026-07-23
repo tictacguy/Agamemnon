@@ -88,10 +88,18 @@ class ExpertManager {
   void warm_expert(int64_t layer, int64_t expert) const;  // pread the expert's bytes into page cache
 
   // FSE: decode expert `idx`'s rANS-compressed w13/w2 into a resident slab
-  // (bounded LRU). Returns pointers to the raw int4 bytes; valid until evicted.
-  struct Decoded { std::vector<uint8_t> w13, w2; uint32_t used = 0; };
-  const Decoded& decode_expert(const std::string& n13, const std::string& n2, int64_t idx,
-                               int64_t w13_bytes, int64_t w2_bytes) const;
+  // (bounded LRU). Returns the entry (raw int4 bytes), valid until evicted.
+  //   may_evict=true  (compute path): always returns an entry, evicting the LRU
+  //                   if the slab is full — never null.
+  //   may_evict=false (background prefetch): fills the slab only when there's
+  //                   spare capacity and returns null when full, so a background
+  //                   decode can NEVER evict a slab entry the compute thread is
+  //                   still reading (the pointers live in `g_w` across the FFN).
+  // used = recency clock (LRU tiebreak); freq = decode-hit count (LFU primary),
+  // so the slab evicts frequency-aware like the resident tier, not pure LRU.
+  struct Decoded { std::vector<uint8_t> w13, w2; uint32_t used = 0; uint32_t freq = 0; };
+  const Decoded* decode_expert(const std::string& n13, const std::string& n2, int64_t idx,
+                               int64_t w13_bytes, int64_t w2_bytes, bool may_evict = true) const;
   mutable std::unordered_map<std::string, Decoded> dslab_;
   mutable std::mutex dslab_mu_;
   mutable uint32_t dclock_ = 0;

@@ -252,6 +252,11 @@ case "$cmd" in
     echo "agamemnon: serve profile=$PROFILE  model=$MODEL" >&2
     exec "$SERVE" --model "$MODEL" --profile "$PROFILE" ${REST[@]+"${REST[@]}"}
     ;;
+  evaluate|eval|bench|benchmark)
+    ensure_built; parse_common "$@"
+    echo "agamemnon: evaluate profile=$PROFILE  model=$MODEL" >&2
+    exec "$RUN" --model "$MODEL" --profile "$PROFILE" --evaluate ${REST[@]+"${REST[@]}"}
+    ;;
   build)
     do_build "$@"
     ;;
@@ -271,6 +276,8 @@ agamemnon — run Inkling locally
   agamemnon chat  [PROFILE] [--model DIR]     interactive chat REPL: streams the
                   reply, shows prefill/decode timing and tokens/sec each turn.
   agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
+  agamemnon evaluate [PROFILE] [--max-tokens N]   benchmark on your hardware:
+                  perplexity + prefill/decode tok/s + latency + I/O scorecard.
   agamemnon build TARGET      build a checkpoint (see targets below).
   agamemnon models            list local checkpoints (size + kind).
   agamemnon setup             interactive wizard (build, get model, quantize).

@@ -30,6 +30,14 @@ class CpuEngine : public InferenceEngine {
     if (!seq_) reset(model_->config().max_seq_len);
     model_->forward_batch(*seq_, tokens, n, last_logits);
   }
+  void forward_batch_logits(const int* tokens, int n, float* logits_per_pos) override {
+    if (!seq_) reset(model_->config().max_seq_len);
+    model_->forward_batch_all(*seq_, tokens, n, logits_per_pos);
+  }
+  void rewind(int64_t new_pos) override { if (seq_) seq_->truncate(new_pos); }
+  bool spec_capable() const override {
+    return model_->tensors().expert_quant_dtype() == DType::I4 && !model_->config().use_sconv;
+  }
   int64_t position() const override { return seq_ ? seq_->position() : 0; }
   int64_t max_context() const override { return seq_ ? seq_->max_context() : 0; }
   ExpertManagerStats expert_stats() const override { return model_->experts().stats(); }

@@ -22,6 +22,15 @@ struct GenerationResult {
   int completion_tokens = 0;
   std::string text;
   std::string finish_reason = "stop";  // "stop" | "length"
+
+  // Benchmark telemetry (populated by generate(); used by `agamemnon evaluate`).
+  double prefill_s = 0.0;              // wall time to prefill the prompt
+  double decode_s = 0.0;              // wall time to generate the completion
+  double decode_p50_ms = 0.0, decode_p90_ms = 0.0, decode_p99_ms = 0.0;  // per-forward latency
+  double expert_hit_rate = 1.0;       // fraction of expert acquires served from cache
+  double decode_gb_streamed = 0.0;    // GB read from disk during decode
+  double spec_accept_rate = 0.0;      // fraction of speculative drafts accepted
+  double tokens_per_forward = 1.0;    // decode tokens per model forward (>1 = speculative win)
 };
 
 // Streams decoded text deltas to `on_piece` (return false to stop early). The

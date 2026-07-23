@@ -7,11 +7,73 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
 
+#if defined(AGA_HAVE_URING)
+#include <liburing.h>
+#endif
+
 namespace aga {
+
+#if defined(AGA_HAVE_URING)
+namespace {
+// One io_uring per thread, lazily created and kept alive for reuse. The
+// background prefetch pool has a fixed set of threads, so this is a small,
+// bounded number of rings.
+constexpr unsigned kUringDepth = 16;         // reads kept in flight per thread
+constexpr size_t   kUringChunk = 512u << 10; // 512 KiB per read
+
+struct Ring {
+  io_uring ring{};
+  bool ok = false;
+  Ring() { ok = (io_uring_queue_init(kUringDepth, &ring, 0) == 0); }
+  ~Ring() { if (ok) io_uring_queue_exit(&ring); }
+};
+thread_local Ring t_ring;
+
+// Warm [offset, offset+len) into the page cache by keeping up to kUringDepth
+// reads in flight at once (into throwaway per-thread buffers) so the device sees
+// a deep queue. Returns false if the ring can't be used (caller falls back).
+bool warm_uring(int fd, size_t offset, size_t len) {
+  if (!t_ring.ok) return false;
+  io_uring* ring = &t_ring.ring;
+  static thread_local std::vector<std::vector<char>> bufs;
+  if (bufs.size() < kUringDepth) {
+    bufs.resize(kUringDepth);
+    for (auto& b : bufs) if (b.size() < kUringChunk) b.resize(kUringChunk);
+  }
+  size_t next_off = 0;     // next byte offset (relative to `offset`) to submit
+  unsigned inflight = 0;
+  // Tag each read with the index of the buffer it writes; reuse a buffer only
+  // once its read has completed (completions arrive out of order), so no two
+  // in-flight reads ever target the same buffer.
+  auto submit_one = [&](unsigned use_buf) -> bool {
+    io_uring_sqe* sqe = io_uring_get_sqe(ring);
+    if (!sqe) return false;
+    size_t want = std::min(kUringChunk, len - next_off);
+    io_uring_prep_read(sqe, fd, bufs[use_buf].data(), (unsigned)want, (off_t)(offset + next_off));
+    io_uring_sqe_set_data64(sqe, use_buf);
+    next_off += want; inflight++;
+    return true;
+  };
+  for (unsigned b = 0; b < kUringDepth && next_off < len; ++b) submit_one(b);
+  if (inflight == 0) return false;             // couldn't queue anything
+  io_uring_submit(ring);
+  while (inflight > 0) {
+    io_uring_cqe* cqe = nullptr;
+    if (io_uring_wait_cqe(ring, &cqe) < 0) return false;  // ring broke; give up
+    unsigned freed = (unsigned)io_uring_cqe_get_data64(cqe);
+    io_uring_cqe_seen(ring, cqe);
+    inflight--;
+    if (next_off < len && submit_one(freed)) io_uring_submit(ring);  // refill the queue
+  }
+  return true;
+}
+}  // namespace
+#endif  // AGA_HAVE_URING
 
 // macOS spells some madvise flags differently / lacks a few Linux ones.
 #ifndef MADV_DONTNEED
@@ -81,6 +143,11 @@ void MmapFile::advise_dontneed(size_t offset, size_t len) const {
 void MmapFile::warm(size_t offset, size_t len) const {
   if (fd_ < 0 || offset >= size_) return;
   if (offset + len > size_) len = size_ - offset;
+#if defined(AGA_HAVE_URING)
+  // Deep-queue async path (Linux). AGA_NO_URING forces the pread fallback.
+  static const bool uring_off = std::getenv("AGA_NO_URING") != nullptr;
+  if (!uring_off && warm_uring(fd_, offset, len)) return;
+#endif
   static thread_local std::vector<char> buf;
   constexpr size_t kChunk = 1u << 20;  // 1 MiB sequential reads
   if (buf.size() < kChunk) buf.resize(kChunk);

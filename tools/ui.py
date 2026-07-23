@@ -13,9 +13,9 @@ Subcommands:
     warn   "message"            warning line
     err    "message"            error line
     panel  "title" "body"       framed panel
-    menu   "title" "k|label|desc" ...   framed numbered menu
     note   "message"            dim indented line
     kv     "label" "value" "hint"       status line
+    card   "MODEL" "PORT" "REC" "HAVE"  full command cheat-sheet
     done   "OUT_DIR" "PORT"     final "how to run" card
 """
 import os
@@ -156,6 +156,60 @@ def cmd_kv(label, value, hint=""):
         print(f"  {label:<14} {value}" + (f"  ({hint})" if hint else ""))
 
 
+def cmd_card(model, port, rec="balanced", have_model="1"):
+    """The command cheat-sheet printed at the end of setup: every `agamemnon`
+    command grouped with a one-line description, so the user drives it directly."""
+    port = int(port)
+    groups = [
+        ("TALK & SERVE", [
+            ("agamemnon chat " + rec, "interactive REPL — streams the reply + per-turn tok/s"),
+            (f"agamemnon serve {rec} --port {port}", "OpenAI-compatible HTTP server"),
+        ]),
+        ("BENCHMARK YOUR HARDWARE", [
+            ("agamemnon evaluate " + rec, "perplexity + prefill/decode tok/s + latency + I/O scorecard"),
+        ]),
+        ("BUILD CHECKPOINTS  (one-time each, from the bf16 source)", [
+            ("agamemnon build int4", "~4x smaller, fast integer kernel — the balanced default"),
+            ("agamemnon build int4-fse", "int4 + lossless rANS — ~27% less disk I/O, bit-identical"),
+            ("agamemnon build int2", "~8x smaller, fits tight RAM"),
+            ("agamemnon build mixed", "hot int4 / cold int2, activation-aware — best at fullspeed"),
+            ("agamemnon build auto", "pick the widest width that fits your RAM"),
+        ]),
+        ("INSPECT & MANAGE", [
+            ("agamemnon models", "list local checkpoints (size + kind)"),
+            ("agamemnon install", "put agamemnon on your PATH"),
+            ("agamemnon --help", "full command reference"),
+        ]),
+    ]
+    if _HAVE_RICH:
+        console.print()
+        console.print(Rule(Text(" agamemnon is ready — run any of these ", style="bold green"),
+                           style="green", align="left"))
+        console.print(f"  [dim]profile:[/dim] [bold]fullspeed[/bold] (fastest) · "
+                      f"[bold]balanced[/bold] (default) · [bold]fullquality[/bold] (bf16)   "
+                      f"[dim]recommended for you:[/dim] [bold {GOLD}]{rec}[/bold {GOLD}]")
+        if have_model != "1":
+            console.print("  [yellow]![/yellow] no model yet — set [bold]AGA_SRC=/path/to/inkling[/bold] "
+                          "(HF checkpoint), then `agamemnon build int4`")
+        for title, rows in groups:
+            console.print(f"\n  [bold {GOLD}]{title}[/bold {GOLD}]")
+            w = max(len(c) for c, _ in rows)
+            for cmd, desc in rows:
+                console.print(f"    [bold]{cmd.ljust(w)}[/bold]   [dim]{desc}[/dim]")
+        console.print(f"\n  [dim]model:[/dim] {model}")
+        console.print()
+    else:
+        print("\n=== agamemnon is ready — run any of these ===")
+        print(f"profile: fullspeed | balanced | fullquality   (recommended: {rec})")
+        if have_model != "1":
+            print("! no model yet — set AGA_SRC=/path/to/inkling, then: agamemnon build int4")
+        for title, rows in groups:
+            print(f"\n{title}")
+            for cmd, desc in rows:
+                print(f"  {cmd}\n      {desc}")
+        print(f"\nmodel: {model}\n")
+
+
 def cmd_done(fast_dir, port, quality_dir=""):
     # fast_dir  = the checkpoint served for balanced/fullspeed (int4 if quantized,
     #             else the bf16 dir). quality_dir = the bf16 checkpoint for
@@ -204,6 +258,7 @@ def main():
         "menu": lambda: cmd_menu(*rest),
         "note": lambda: cmd_note(rest[0]),
         "kv": lambda: cmd_kv(*rest[:3]),
+        "card": lambda: cmd_card(*rest[:4]),
         "done": lambda: cmd_done(*rest[:3]),
     }
     fn = fns.get(cmd)

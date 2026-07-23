@@ -22,6 +22,11 @@ class SequenceState {
   int64_t position() const { return pos_; }
   void reset() { pos_ = 0; }
   int64_t max_context() const { return max_ctx_; }
+  // Rewind the write cursor after a rejected speculative batch. Only lowers the
+  // position; stale KV beyond `p` is harmless (attention reads only [0, pos_)).
+  // NOTE: correct only when the model has no short-conv state to unwind — the
+  // caller (speculative decode) is gated on !use_sconv for exactly this reason.
+  void truncate(int64_t p) { if (p >= 0 && p < pos_) pos_ = p; }
 
  private:
   friend class Model;
@@ -63,6 +68,11 @@ class Model {
   // batch's tokens that route to it). Falls back to per-token forward if the
   // experts are not plain int4. Logits written only for the last token.
   void forward_batch(SequenceState& seq, const int* tokens, int n, float* last_logits);
+  // Same batched pass, but write logits for EVERY position: all_logits is
+  // [n * vocab], where all_logits[j*vocab..] is the distribution predicting the
+  // token that follows tokens[j]. Used by speculative decode to verify a whole
+  // drafted continuation in one expert-major pass.
+  void forward_batch_all(SequenceState& seq, const int* tokens, int n, float* all_logits);
   void set_prefetch_enabled(bool on) { prefetch_enabled_ = on; }
 
   // Importance-matrix calibration: accumulate per-layer sum(x^2) over the expert
@@ -78,6 +88,10 @@ class Model {
   void moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, float* out);
   void moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
                  float* const* out, int n);
+  // Shared body for forward_batch / forward_batch_all. Exactly one of last_logits
+  // / all_logits is non-null (last_logits => only tokens[n-1]; all_logits => all).
+  void forward_batch_impl(SequenceState& seq, const int* tokens, int n,
+                          float* last_logits, float* all_logits);
   void pilot_prefetch(int64_t layer, const float* hidden);  // cross-layer expert lookahead
   void dense_ffn(int64_t layer, const float* h_norm, float* out);
 

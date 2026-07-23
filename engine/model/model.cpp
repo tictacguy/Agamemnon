@@ -734,9 +734,24 @@ void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
 // the per-token forward if the experts are not plain int4.
 // ---------------------------------------------------------------------------
 void Model::forward_batch(SequenceState& seq, const int* tokens, int n, float* last_logits) {
+  forward_batch_impl(seq, tokens, n, last_logits, nullptr);
+}
+
+void Model::forward_batch_all(SequenceState& seq, const int* tokens, int n, float* all_logits) {
+  forward_batch_impl(seq, tokens, n, nullptr, all_logits);
+}
+
+void Model::forward_batch_impl(SequenceState& seq, const int* tokens, int n,
+                               float* last_logits, float* all_logits) {
   const ModelConfig& cfg = cfg_;
   if (n <= 1 || st_.expert_quant_dtype() != DType::I4) {
-    for (int i = 0; i < n; ++i) forward(seq, tokens[i], i + 1 == n ? last_logits : nullptr);
+    // Per-token fallback: forward() writes the logits for whichever position the
+    // caller asked for (all positions, or just the last).
+    for (int i = 0; i < n; ++i) {
+      float* lg = all_logits ? all_logits + (size_t)i * cfg.vocab_size
+                             : (i + 1 == n ? last_logits : nullptr);
+      forward(seq, tokens[i], lg);
+    }
     return;
   }
   const int64_t hidden = cfg.hidden_size;
@@ -804,11 +819,17 @@ void Model::forward_batch(SequenceState& seq, const int* tokens, int n, float* l
   }
   seq.pos_ = base + n;
 
-  if (last_logits) {
+  // Project to vocab. all_logits => every position (speculative verify);
+  // last_logits => only the final token (prefill). At most one is non-null.
+  if (last_logits || all_logits) {
     std::vector<float> fnw; dequant_norm(stw(final_norm_name_), fnw);
-    rmsnorm(seq.xb_.data(), X[n - 1].data(), fnw.data(), hidden, cfg.rms_norm_eps);
-    linear(stw(lm_head_name_), seq.xb_.data(), last_logits);
-    if (cfg.logits_mup > 1.0) scale_inplace(last_logits, 1.0f / (float)cfg.logits_mup, cfg.vocab_size);
+    const int lo = all_logits ? 0 : n - 1;
+    for (int t = lo; t < n; ++t) {
+      float* out = all_logits ? all_logits + (size_t)t * cfg.vocab_size : last_logits;
+      rmsnorm(seq.xb_.data(), X[t].data(), fnw.data(), hidden, cfg.rms_norm_eps);
+      linear(stw(lm_head_name_), seq.xb_.data(), out);
+      if (cfg.logits_mup > 1.0) scale_inplace(out, 1.0f / (float)cfg.logits_mup, cfg.vocab_size);
+    }
   }
 }
 

@@ -94,12 +94,24 @@ at zero quality cost.
 The practical upshot: the hot experts and the KV cache stay close to the compute,
 the long tail stays on disk, and the machine only pays for the sparsity it uses.
 
+**Speculative decoding (batched verify).** Because decode is bound by *loading
+experts*, not by math, the engine drafts a short continuation from the context
+(most-recent n-gram match — no draft model) and **verifies it in one expert-major
+batched pass**: K+1 tokens then share a single round of expert I/O. It's exact —
+a draft is accepted only when it equals the token the model itself would produce,
+so greedy output is bit-identical to plain decode and sampling is
+distribution-identical (verified). An adaptive throttle pauses drafting when
+acceptance drops (so it never *costs* I/O on unpredictable text) and re-engages on
+repetitive spans — code, JSON, quoted text — where it pays the most. `AGA_NO_SPEC`
+disables it; `AGA_SPEC_K` sets the draft length.
+
 **What sets decode speed:** whether the active expert set fits in RAM. When it
 does (pick a quantization whose experts fit — that's what `--dtype auto` and the
 `fullspeed` profile aim for), decode is compute-bound and fast; when the set is
 larger than RAM, decode is bound by streaming the cold experts from disk no matter
-how fast the math is. Prefill scales with the batched expert-major path; a GPU
-accelerates whatever experts fit in VRAM.
+how fast the math is. Speculative decoding amortizes that streaming over several
+tokens; prefill scales with the batched expert-major path; a GPU accelerates
+whatever experts fit in VRAM.
 
 ## Getting it running
 
@@ -116,16 +128,47 @@ git clone <your-fork-url> agamemnon && cd agamemnon
 ./setup.sh --yes      # non-interactive: bootstrap, auto-quantize, print how-to-run
 ```
 
-Once bootstrapped, drive everything from the CLI directly:
+`setup.sh` is **not** a step-chain wizard: it bootstraps, then prints a command
+cheat-sheet (every command + a one-line description) and gets out of your way —
+you drive it from the CLI:
 
 ```bash
 agamemnon chat balanced        # talk to it (fullspeed | fullquality)
 agamemnon serve balanced --port 31020
+agamemnon evaluate balanced    # benchmark on YOUR hardware (see below)
 agamemnon build int4           # int8 | int2 | vq2 | auto
 agamemnon build int4-fse       # + lossless rANS, ~27% less disk I/O
 agamemnon build mixed          # hot int4 / cold int2, activation-aware
 agamemnon models               # list checkpoints (size + kind)
 ```
+
+### Benchmark it on your hardware — `agamemnon evaluate`
+
+`agamemnon evaluate [profile]` runs a self-contained suite and prints a scorecard,
+so you can see how Inkling performs on *your* box (and compare quantization
+levels):
+
+- **perplexity** on a fixed built-in passage — deterministic and comparable
+  across quant tiers of the same model (lower = the quant kept more quality);
+- **prefill** and **decode** throughput (tok/s), with per-forward latency
+  **p50/p90/p99**;
+- **speculative** acceptance and tokens-per-forward (the I/O-amortization gain);
+- **expert cache** hit rate, GB streamed during decode, and how much of the
+  expert set is resident (i.e. whether you're compute- or I/O-bound).
+
+```
+┌─ agamemnon evaluate ────────────────────────────────────────
+│ model      models/inkling-int4-fse
+│ resident   142 / 15360 experts cached (1%)  — streams the rest (I/O-bound)
+├─ quality ───────────────────────────────────────────────────
+│ perplexity 4.812   (fixed passage; lower is better; compare across quant)
+├─ throughput ────────────────────────────────────────────────
+│ prefill    38.4 tok/s   decode 0.51 tok/s   (p50 1980 ms · p90 2210 ms · p99 …)
+│ speculative 46% drafts accepted · 1.6 tokens/forward  (amortizing expert I/O)
+│ expert I/O 61% cache hit · 22.4 GB streamed during decode
+└──────────────────────────────────────────────────────────────
+```
+(numbers illustrative). Lower `--max-tokens` on slow/I/O-bound hardware.
 
 **There is no conversion step** — the engine reads Inkling's native
 `config.json` + `*.safetensors` directly and streams the experts from disk. A

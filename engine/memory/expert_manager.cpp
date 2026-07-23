@@ -66,7 +66,12 @@ ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size
   int pf = 8;
   if (const char* e = std::getenv("AGA_PREFETCH_THREADS")) { int v = std::atoi(e); if (v >= 0) pf = v; }
   for (int i = 0; i < pf; ++i) pf_threads_.emplace_back([this] { prefetch_worker(); });
-  if (pf > 0) AGA_INFO("ExpertManager: %d background prefetch threads (pread warm)", pf);
+#if defined(AGA_HAVE_URING)
+  const char* how = std::getenv("AGA_NO_URING") ? "pread warm" : "io_uring async, depth 16";
+#else
+  const char* how = "pread warm";
+#endif
+  if (pf > 0) AGA_INFO("ExpertManager: %d background prefetch threads (%s)", pf, how);
 }
 
 ExpertManager::~ExpertManager() {
@@ -83,8 +88,17 @@ void ExpertManager::warm_expert(int64_t layer, int64_t e) const {
   const int bits = dtype_bits(qt == DType::Unknown ? cfg_.weight_dtype : qt);
   const int64_t w13b = 2 * inter_ * hidden_ * bits / 8;
   const int64_t w2b = hidden_ * inter_ * bits / 8;
-  st_->warm_range(w13_name(layer) + suffix, w13b * idx, w13b);
-  st_->warm_range(w2_name(layer) + suffix, w2b * idx, w2b);
+  const std::string n13 = w13_name(layer) + suffix, n2 = w2_name(layer) + suffix;
+  // FSE: decode into the slab here (in the background) so acquire() is a hit and
+  // the rANS decode is OFF the per-token critical path. Reading the compressed
+  // blob also warms its pages. may_evict=false so a background decode can never
+  // evict an entry the compute thread is still reading. Non-FSE: just warm bytes.
+  if (st_->experts_fse() && qt != DType::Unknown && st_->has(n13 + ".fse")) {
+    decode_expert(n13, n2, idx, w13b, w2b, /*may_evict=*/false);
+  } else {
+    st_->warm_range(n13, w13b * idx, w13b);
+    st_->warm_range(n2, w2b * idx, w2b);
+  }
   bytes_streamed_.fetch_add((uint64_t)(w13b + w2b), std::memory_order_relaxed);
 }
 
@@ -192,9 +206,9 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
   const uint8_t* w13b;
   const uint8_t* w2b;
   if (fse) {  // decoded slab holds exactly this expert (offset 0)
-    const Decoded& ds = decode_expert(n13, n2, e, (2 * inter_ * hidden_ * bits) / 8,
-                                      (hidden_ * inter_ * bits) / 8);
-    w13b = ds.w13.data(); w2b = ds.w2.data();
+    const Decoded* ds = decode_expert(n13, n2, e, (2 * inter_ * hidden_ * bits) / 8,
+                                      (hidden_ * inter_ * bits) / 8);  // may_evict: never null
+    w13b = ds->w13.data(); w2b = ds->w2.data();
   } else {
     w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
     w2b = w2->data + (hidden_ * inter_ * e * bits) / 8;
@@ -222,18 +236,34 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
 }
 
 // Decompress expert `idx`'s rANS streams into a resident slab (LRU, capacity_).
-const ExpertManager::Decoded& ExpertManager::decode_expert(
+const ExpertManager::Decoded* ExpertManager::decode_expert(
     const std::string& n13, const std::string& n2, int64_t idx,
-    int64_t w13_bytes, int64_t w2_bytes) const {
+    int64_t w13_bytes, int64_t w2_bytes, bool may_evict) const {
   std::lock_guard<std::mutex> lk(dslab_mu_);
   const std::string key = n13 + "#" + std::to_string(idx);
   auto it = dslab_.find(key);
-  if (it != dslab_.end()) { it->second.used = ++dclock_; return it->second; }
-  // evict LRU if over capacity
-  while (dslab_.size() >= capacity_ && !dslab_.empty()) {
-    auto lru = dslab_.begin();
-    for (auto j = dslab_.begin(); j != dslab_.end(); ++j) if (j->second.used < lru->second.used) lru = j;
-    dslab_.erase(lru);
+  if (it != dslab_.end()) { it->second.used = ++dclock_; ++it->second.freq; return &it->second; }
+  // Evict when over capacity, frequency-aware (LFU primary, LRU tiebreak) to
+  // match the resident tier — a hot decoded expert isn't dropped for a
+  // recently-touched cold one. CRITICAL: never evict an entry touched within the
+  // last `guard` decodes — the compute path holds decoded pointers (in `g_w`)
+  // across a whole token's FFN, so a same-token decode must not free an entry
+  // still in use. LFU alone would (a fresh entry has freq=1); the recency guard
+  // protects the in-use working set. capacity's floor guarantees older victims
+  // exist. A background prefetch (may_evict=false) bails when full instead.
+  if (dslab_.size() >= capacity_) {
+    if (!may_evict) return nullptr;
+    const uint32_t guard = (uint32_t)(cfg_.n_active_experts + cfg_.n_shared_experts) + 8;
+    auto score = [](const Decoded& d) { return ((uint64_t)d.freq << 32) | d.used; };
+    while (dslab_.size() >= capacity_) {
+      auto victim = dslab_.end();
+      for (auto j = dslab_.begin(); j != dslab_.end(); ++j) {
+        if (j->second.used + guard > dclock_) continue;  // in-use working set: skip
+        if (victim == dslab_.end() || score(j->second) < score(victim->second)) victim = j;
+      }
+      if (victim == dslab_.end()) break;  // all entries are recent — grow briefly
+      dslab_.erase(victim);
+    }
   }
   Decoded d;
   auto load = [&](const std::string& base, int64_t nbytes, std::vector<uint8_t>& dst) {
@@ -249,8 +279,9 @@ const ExpertManager::Decoded& ExpertManager::decode_expert(
   load(n13, w13_bytes, d.w13);
   load(n2, w2_bytes, d.w2);
   d.used = ++dclock_;
+  d.freq = 1;
   auto res = dslab_.emplace(key, std::move(d));
-  return res.first->second;
+  return &res.first->second;
 }
 
 ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {

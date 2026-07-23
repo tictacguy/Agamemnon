@@ -43,6 +43,22 @@ class InferenceEngine {
     for (int i = 0; i < n; ++i) forward(tokens[i], i + 1 == n ? last_logits : nullptr);
   }
 
+  // Batched forward writing logits for EVERY position (logits_per_pos is
+  // [n * vocab]). Used by speculative decode to verify a drafted continuation in
+  // one expert-major pass. Default: a per-token loop (no I/O amortization).
+  virtual void forward_batch_logits(const int* tokens, int n, float* logits_per_pos) {
+    const int64_t v = config().vocab_size;
+    for (int i = 0; i < n; ++i) forward(tokens[i], logits_per_pos + (size_t)i * v);
+  }
+
+  // Rewind the KV write cursor to `new_pos` after a partially-rejected
+  // speculative batch (stale KV beyond it is overwritten on the next forward).
+  virtual void rewind(int64_t /*new_pos*/) {}
+
+  // True if batched verify actually amortizes expert I/O (int4 experts, no
+  // short-conv state to unwind) — i.e. speculative decode is worth enabling.
+  virtual bool spec_capable() const { return false; }
+
   // Dump per-expert selection counts (for the mixed-precision calibrator).
   virtual void dump_expert_frequencies(const std::string& /*path*/) {}
 

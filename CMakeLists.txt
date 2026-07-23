@@ -64,6 +64,27 @@ if(AGA_ASAN)
 endif()
 
 # ----------------------------------------------------------------------------
+# io_uring (optional, Linux) — deep-queue async reads for the expert prefetcher.
+# When liburing is present the background warm path submits many reads at once so
+# the storage array pipelines them; otherwise it falls back to serial pread.
+# ----------------------------------------------------------------------------
+option(AGA_URING "Use io_uring for async expert reads if liburing is found" ON)
+if(AGA_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_path(URING_INCLUDE_DIR liburing.h)
+  find_library(URING_LIBRARY uring)
+  if(URING_INCLUDE_DIR AND URING_LIBRARY)
+    target_include_directories(aga PRIVATE ${URING_INCLUDE_DIR})
+    target_link_libraries(aga PUBLIC ${URING_LIBRARY})
+    target_compile_definitions(aga PRIVATE AGA_HAVE_URING=1)
+    message(STATUS "agamemnon: io_uring ENABLED (${URING_LIBRARY})")
+  else()
+    message(STATUS "agamemnon: liburing not found — expert prefetch uses pread")
+  endif()
+else()
+  message(STATUS "agamemnon: io_uring disabled (not Linux or -DAGA_URING=OFF)")
+endif()
+
+# ----------------------------------------------------------------------------
 # CUDA backend (optional — enabled on GPU servers with -DAGA_CUDA=ON)
 # ----------------------------------------------------------------------------
 if(AGA_CUDA)

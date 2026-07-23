@@ -1,6 +1,7 @@
 // aga-run — load a model and generate from a prompt, streaming to stdout.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -134,12 +135,110 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// evaluate — a self-contained benchmark suite users can run to see how Inkling
+// performs on THEIR hardware: quality (perplexity on a fixed passage, comparable
+// across quantization levels) + throughput (prefill/decode tok/s, per-token
+// latency percentiles, expert-cache hit rate, GB streamed, speculative gain).
+// ---------------------------------------------------------------------------
+static int evaluate(InferenceEngine& engine, const Tokenizer& tok,
+                    const std::string& model_dir, int decode_tokens) {
+  using clock = std::chrono::steady_clock;
+  const ModelConfig& cfg = engine.config();
+
+  // Neutral English prose — fixed so perplexity is comparable run-to-run and
+  // across quantization levels of the same model (lower = the quant kept more of
+  // the model's predictive quality). It is NOT comparable across different models.
+  static const char* kPassage =
+      "The history of science is the study of how the natural world has been "
+      "understood over the centuries. Early astronomers charted the motions of the "
+      "planets long before anyone could explain why they moved as they did. The "
+      "invention of the telescope and the microscope opened realms that unaided "
+      "senses could never reach, and each new instrument reshaped what people "
+      "believed to be true. Progress rarely followed a straight line: ideas were "
+      "proposed, tested, discarded, and revived, and a theory was only as good as "
+      "the evidence that supported it. What endures is the method itself, patient "
+      "and self-correcting, turning careful observation into durable knowledge.";
+
+  std::vector<int> ids = tok.encode(kPassage, /*add_bos=*/true);
+  const int ppl_cap = 96;                       // bound teacher-forcing on slow HW
+  if ((int)ids.size() > ppl_cap) ids.resize(ppl_cap);
+  const int N = (int)ids.size();
+  if (N < 4) { std::fprintf(stderr, "[eval] passage tokenized too short\n"); return 1; }
+
+  std::fprintf(stderr, "[eval] measuring perplexity over %d tokens, then decoding %d...\n",
+               N, decode_tokens);
+
+  // --- Quality: perplexity via teacher forcing (feed the true tokens) ---
+  const int64_t ctx = std::min<int64_t>(cfg.max_seq_len, N + decode_tokens + 8);
+  engine.reset(ctx);
+  std::vector<float> logits(cfg.vocab_size);
+  double nll = 0.0; int cnt = 0;
+  for (int i = 0; i < N; ++i) {
+    engine.forward(ids[i], logits.data());
+    if (i + 1 < N) {
+      const float* L = logits.data();
+      double m = L[0];
+      for (int v = 1; v < cfg.vocab_size; ++v) if (L[v] > m) m = L[v];
+      double se = 0.0;
+      for (int v = 0; v < cfg.vocab_size; ++v) se += std::exp((double)L[v] - m);
+      nll += (m + std::log(se)) - (double)L[ids[i + 1]];  // -log p(true next)
+      ++cnt;
+    }
+  }
+  double ppl = cnt ? std::exp(nll / cnt) : 0.0;
+
+  // --- Throughput: real decode path (batched prefill + speculative decode) ---
+  GenerationOptions g;
+  g.max_tokens = decode_tokens;
+  g.sampling.temperature = 0.0f;   // greedy: deterministic, comparable
+  auto r = generate(engine, tok, ids, g, nullptr);
+
+  const auto st = engine.expert_stats();
+  const double prefill_tps = r.prefill_s > 0 ? N / r.prefill_s : 0.0;
+  const double decode_tps = r.decode_s > 0 ? r.completion_tokens / r.decode_s : 0.0;
+  const size_t total_experts =
+      (size_t)(cfg.n_layers - cfg.first_k_dense) * cfg.n_routed_experts;
+
+  // --- Scorecard (stdout, so it can be captured/compared) ---
+  std::printf("\n");
+  std::printf("┌─ agamemnon evaluate ────────────────────────────────────────\n");
+  std::printf("│ model      %s\n", model_dir.c_str());
+  std::printf("│ backend    %s\n", engine.device());
+  std::printf("│ arch       %lld layers · hidden %lld · %lld routed experts (top-%lld) + %lld shared\n",
+              (long long)cfg.n_layers, (long long)cfg.hidden_size,
+              (long long)cfg.n_routed_experts, (long long)cfg.n_active_experts,
+              (long long)cfg.n_shared_experts);
+  std::printf("│ resident   %zu / %zu experts cached (%.0f%%)%s\n",
+              std::min(st.resident, total_experts), total_experts,
+              total_experts ? 100.0 * std::min(st.resident, total_experts) / total_experts : 100.0,
+              st.resident >= total_experts ? "  — full set fits (compute-bound)" : "  — streams the rest (I/O-bound)");
+  std::printf("├─ quality ───────────────────────────────────────────────────\n");
+  std::printf("│ perplexity %.3f   (fixed passage; lower is better; compare across quant)\n", ppl);
+  std::printf("├─ throughput ────────────────────────────────────────────────\n");
+  std::printf("│ prefill    %.2f tok/s   (%d tokens in %.2fs, batched expert-major)\n",
+              prefill_tps, N, r.prefill_s);
+  std::printf("│ decode     %.2f tok/s   (%d tokens in %.2fs)\n",
+              decode_tps, r.completion_tokens, r.decode_s);
+  std::printf("│ latency    p50 %.0f ms · p90 %.0f ms · p99 %.0f ms  per model forward\n",
+              r.decode_p50_ms, r.decode_p90_ms, r.decode_p99_ms);
+  std::printf("│ speculative %.0f%% drafts accepted · %.2f tokens/forward%s\n",
+              100.0 * r.spec_accept_rate, r.tokens_per_forward,
+              r.tokens_per_forward > 1.05 ? "  (amortizing expert I/O)" : "");
+  std::printf("│ expert I/O %.0f%% cache hit · %.2f GB streamed during decode\n",
+              100.0 * r.expert_hit_rate, r.decode_gb_streamed);
+  std::printf("└──────────────────────────────────────────────────────────────\n");
+  std::fflush(stdout);
+  return 0;
+}
+
 static void usage() {
   std::fprintf(stderr,
       "Usage: aga-run --model DIR (--prompt TEXT | --chat) [options]\n"
       "  --model DIR        model directory (native Inkling checkpoint)\n"
       "  --prompt TEXT      one-shot prompt text\n"
       "  --chat             interactive multi-turn chat REPL (streams + per-turn stats)\n"
+      "  --evaluate         run the benchmark suite (perplexity + throughput scorecard)\n"
       "  --profile P        fullspeed | balanced | fullquality (tunes RAM/GPU/prefetch)\n"
       "  --effort F         chat thinking-effort level 0..0.99 (default 0.7)\n"
       "  --max-tokens N     max new tokens (default 128, chat 512)\n"
@@ -162,7 +261,7 @@ int main(int argc, char** argv) {
   std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
-  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false;
+  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -170,6 +269,7 @@ int main(int argc, char** argv) {
     else if (a == "--token-ids") token_ids = arg(argc, argv, i);
     else if (a == "--prompt") prompt = arg(argc, argv, i);
     else if (a == "--chat") chat = true;
+    else if (a == "--evaluate") do_eval = true;
     else if (a == "--profile") profile = arg(argc, argv, i);
     else if (a == "--effort") effort = arg(argc, argv, i);
     else if (a == "--max-tokens") { opts.max_tokens = std::atoi(arg(argc, argv, i)); max_tokens_set = true; }
@@ -190,12 +290,14 @@ int main(int argc, char** argv) {
   if (self_check) return run_self_check(model_dir);
   if (!profile.empty()) apply_profile(profile, device);
   else profile = "balanced";
-  if (!chat && prompt.empty() && token_ids.empty()) { usage(); return 2; }
+  if (!chat && !do_eval && prompt.empty() && token_ids.empty()) { usage(); return 2; }
   if (chat && !max_tokens_set) opts.max_tokens = 512;  // longer replies by default in chat
+  if (do_eval && !max_tokens_set) opts.max_tokens = 64;  // modest decode run for the benchmark
 
   try {
     auto engine = InferenceEngine::load(model_dir, device);
     auto tok = Tokenizer::load(model_dir, engine->config());
+    if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);
     if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy
     if (chat) return chat_repl(*engine, *tok, opts, effort, profile);
 
