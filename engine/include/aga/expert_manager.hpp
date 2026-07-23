@@ -44,6 +44,7 @@ struct ExpertManagerStats {
   size_t   capacity = 0;
   size_t   pinned = 0;
   size_t   resident_bytes = 0;
+  uint64_t bytes_streamed = 0;  // expert bytes pread by the prefetch pool
 };
 
 class ExpertManager {
@@ -85,6 +86,15 @@ class ExpertManager {
                DType& qt, int& gs) const;
   void advise(int64_t layer, int64_t expert, bool willneed) const;
   void warm_expert(int64_t layer, int64_t expert) const;  // pread the expert's bytes into page cache
+
+  // FSE: decode expert `idx`'s rANS-compressed w13/w2 into a resident slab
+  // (bounded LRU). Returns pointers to the raw int4 bytes; valid until evicted.
+  struct Decoded { std::vector<uint8_t> w13, w2; uint32_t used = 0; };
+  const Decoded& decode_expert(const std::string& n13, const std::string& n2, int64_t idx,
+                               int64_t w13_bytes, int64_t w2_bytes) const;
+  mutable std::unordered_map<std::string, Decoded> dslab_;
+  mutable std::mutex dslab_mu_;
+  mutable uint32_t dclock_ = 0;
   void evict_if_needed_locked();
   void load_hot_map();
 
@@ -97,6 +107,7 @@ class ExpertManager {
   mutable std::mutex pf_mu_;
   std::condition_variable pf_cv_;
   bool pf_stop_ = false;
+  mutable std::atomic<uint64_t> bytes_streamed_{0};
 
   const SafeTensors* st_;
   ModelConfig cfg_;

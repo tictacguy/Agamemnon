@@ -10,6 +10,7 @@
 
 #include "aga/json.hpp"
 #include "aga/log.hpp"
+#include "aga/rans.hpp"
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -84,6 +85,7 @@ void ExpertManager::warm_expert(int64_t layer, int64_t e) const {
   const int64_t w2b = hidden_ * inter_ * bits / 8;
   st_->warm_range(w13_name(layer) + suffix, w13b * idx, w13b);
   st_->warm_range(w2_name(layer) + suffix, w2b * idx, w2b);
+  bytes_streamed_.fetch_add((uint64_t)(w13b + w2b), std::memory_order_relaxed);
 }
 
 void ExpertManager::prefetch_worker() {
@@ -160,11 +162,13 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
                                        DType qt, int gs) const {
   ExpertHandle h;
   const std::string n13 = w13_name(layer) + suffix, n2 = w2_name(layer) + suffix;
-  const SafeTensors::View* w13 = st_->find(n13);
-  const SafeTensors::View* w2 = st_->find(n2);
-  if (!w13 || !w2) return h;
+  // FSE: the raw weight tensor is replaced by a rANS blob; decode into a slab.
+  const bool fse = st_->experts_fse() && qt != DType::Unknown && st_->has(n13 + ".fse");
+  const SafeTensors::View* w13 = fse ? nullptr : st_->find(n13);
+  const SafeTensors::View* w2 = fse ? nullptr : st_->find(n2);
+  if (!fse && (!w13 || !w2)) return h;
 
-  if (qt == DType::Unknown) {  // bf16 (native) path
+  if (qt == DType::Unknown) {  // bf16 (native) path — never FSE
     const DType dt = w13->dtype;
     const int bits = dtype_bits(dt);
     const uint8_t* w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
@@ -185,8 +189,16 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
 
   const int64_t ng13 = grouped ? (hidden_ + gs - 1) / gs : 1;
   const int64_t ng2 = grouped ? (inter_ + gs - 1) / gs : 1;
-  const uint8_t* w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
-  const uint8_t* w2b = w2->data + (hidden_ * inter_ * e * bits) / 8;
+  const uint8_t* w13b;
+  const uint8_t* w2b;
+  if (fse) {  // decoded slab holds exactly this expert (offset 0)
+    const Decoded& ds = decode_expert(n13, n2, e, (2 * inter_ * hidden_ * bits) / 8,
+                                      (hidden_ * inter_ * bits) / 8);
+    w13b = ds.w13.data(); w2b = ds.w2.data();
+  } else {
+    w13b = w13->data + (2 * inter_ * hidden_ * e * bits) / 8;
+    w2b = w2->data + (hidden_ * inter_ * e * bits) / 8;
+  }
   const float* w13sc = reinterpret_cast<const float*>(w13s->data) + e * 2 * inter_ * ng13;
   const float* w2sc = reinterpret_cast<const float*>(w2s->data) + e * hidden_ * ng2;
   const float* w13ze = w13z ? reinterpret_cast<const float*>(w13z->data) + e * 2 * inter_ * ng13 : nullptr;
@@ -207,6 +219,38 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
       h.down.codebook = reinterpret_cast<const float*>(cb->data) + e * ncb;
   }
   return h;
+}
+
+// Decompress expert `idx`'s rANS streams into a resident slab (LRU, capacity_).
+const ExpertManager::Decoded& ExpertManager::decode_expert(
+    const std::string& n13, const std::string& n2, int64_t idx,
+    int64_t w13_bytes, int64_t w2_bytes) const {
+  std::lock_guard<std::mutex> lk(dslab_mu_);
+  const std::string key = n13 + "#" + std::to_string(idx);
+  auto it = dslab_.find(key);
+  if (it != dslab_.end()) { it->second.used = ++dclock_; return it->second; }
+  // evict LRU if over capacity
+  while (dslab_.size() >= capacity_ && !dslab_.empty()) {
+    auto lru = dslab_.begin();
+    for (auto j = dslab_.begin(); j != dslab_.end(); ++j) if (j->second.used < lru->second.used) lru = j;
+    dslab_.erase(lru);
+  }
+  Decoded d;
+  auto load = [&](const std::string& base, int64_t nbytes, std::vector<uint8_t>& dst) {
+    dst.resize(nbytes);
+    const SafeTensors::View* blob = st_->find(base + ".fse");
+    const SafeTensors::View* offs = st_->find(base + ".fse_off");
+    if (!blob || !offs) { std::fill(dst.begin(), dst.end(), 0); return; }
+    const int64_t* off = reinterpret_cast<const int64_t*>(offs->data);
+    const int64_t a = off[idx], b = off[idx + 1];
+    if (!rans::decompress(blob->data + a, (size_t)(b - a), dst.data(), (size_t)nbytes))
+      std::fill(dst.begin(), dst.end(), 0);  // integrity failure -> zeros (audible as garbage)
+  };
+  load(n13, w13_bytes, d.w13);
+  load(n2, w2_bytes, d.w2);
+  d.used = ++dclock_;
+  auto res = dslab_.emplace(key, std::move(d));
+  return res.first->second;
 }
 
 ExpertHandle ExpertManager::slice(int64_t layer, int64_t e) const {
@@ -341,6 +385,7 @@ ExpertManagerStats ExpertManager::stats() const {
                                                                 : st_->expert_quant_dtype();
   const size_t per = dtype_storage_bytes(wdt, (size_t)3 * inter_ * hidden_);
   s.resident_bytes = s.resident * per;
+  s.bytes_streamed = bytes_streamed_.load(std::memory_order_relaxed);
   return s;
 }
 

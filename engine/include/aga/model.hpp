@@ -78,6 +78,7 @@ class Model {
   void moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, float* out);
   void moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
                  float* const* out, int n);
+  void pilot_prefetch(int64_t layer, const float* hidden);  // cross-layer expert lookahead
   void dense_ffn(int64_t layer, const float* h_norm, float* out);
 
   WeightRef stw(const std::string& name) const;        // required tensor -> WeightRef

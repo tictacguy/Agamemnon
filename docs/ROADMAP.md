@@ -133,6 +133,39 @@ from the config + tensor names (see [INKLING.md](INKLING.md)):
       seam; automatic on a CUDA build with a GPU (`AGA_GPU=0` disables), interleave-
       aware upload, CPU fallback on any miss/error. (See the compute section above.)
 
+## Streaming on modest RAM
+
+The goal: fast decode without keeping ~half the model resident — stream int4
+experts fast enough that a small resident cache suffices. (Running a 900B+ model
+does **not** require loading it all into RAM; only the experts a token touches,
+and those can stream — the union across a conversation just tends toward the
+whole bank, so you want as many resident as fit + fast streaming for the rest.)
+
+- [x] **Cross-layer pilot prefetch**: approximate the next MoE layer's router on
+      the current hidden state and warm its likely experts in the background while
+      the current layer computes — a layer of lead time (`AGA_NO_PILOT` disables).
+      Best-effort; never changes output.
+- [x] **I/O telemetry**: decode p50/p90/p99 latency + cold-load tail detector,
+      expert hit %, loads/token, GB/MB streamed per token — shows whether decode
+      stalls on cold reads and whether prefetch overlaps.
+- [ ] **io_uring async expert reader** (Linux): batch a layer's missed experts into
+      one `io_uring_enter` (`IOSQE_ASYNC`), many reads in flight, wait lazily per
+      expert — the lever that makes int4 decode fast at a small resident footprint
+      vs synchronous mmap faults. Build on a **pread-into-slab** expert cache (drop
+      mmap for experts: pread → reusable slab → `fadvise(DONTNEED)`, RSS bounded to
+      a chosen cache size).
+- [x] **FSE (rANS) compression of int4 experts** (`aga-fse-pack`): an order-0 rANS
+      byte coder losslessly shrinks the routed-expert int4 bytes (~1.37x, near the
+      white-nibble entropy floor), so ~27% fewer bytes stream off disk. Experts
+      decode into a bounded LRU **slab pool** in the ExpertManager on acquire
+      (shared experts + scales stay raw). Verified **bit-identical** to plain int4;
+      GPU offload auto-disabled under FSE (slab pointers aren't stable).
+      `agamemnon chat balanced` prefers an `inkling-int4-fse` checkpoint if present.
+      Still pending: an **io_uring async fill** of the compressed reads (Linux) so
+      the decode overlaps compute (today the slab decode is on the acquire path).
+- [ ] **O_DIRECT + coalesced reads + multi-drive split/mirror**; **o200k
+      backtracking pretokenizer** (byte-exact tiktoken, no regex engine).
+
 ## V3 — Expert paging & throughput
 
 - [ ] VRAM expert cache with its own LRU (distinct from the RAM tier)

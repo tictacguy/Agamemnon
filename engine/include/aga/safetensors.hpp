@@ -51,6 +51,7 @@ class SafeTensors {
   // tensors; ExpertManager slices data + scales together. Unknown => bf16.
   DType expert_quant_dtype() const { return eq_dtype_; }
   int expert_group_size() const { return eq_group_; }
+  bool experts_fse() const { return eq_fse_; }  // routed-expert weights rANS-compressed
 
   // Directory this was opened from (for sibling manifests like hot_map.json).
   const std::string& dir() const { return dir_; }
@@ -85,6 +86,7 @@ class SafeTensors {
   std::string dir_;
   DType eq_dtype_ = DType::Unknown;
   int eq_group_ = 0;
+  bool eq_fse_ = false;
 };
 
 }  // namespace aga

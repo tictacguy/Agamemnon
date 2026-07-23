@@ -61,16 +61,19 @@ resolve_model() {  # $1 = profile
   local mixed="${AGA_MIXED:-$ROOT/models/inkling-mixed}"
   local int2="${AGA_INT2:-$ROOT/models/inkling-int2}"
   local int4="${AGA_INT4:-$ROOT/models/inkling-int4}"
+  # FSE variants (routed experts rANS-compressed, ~27% less disk I/O, lossless).
+  local int4fse="${AGA_INT4_FSE:-$ROOT/models/inkling-int4-fse}"
   local want dt order
   case "$profile" in
     # fullspeed prefers a mixed (hot int4 / cold int2) checkpoint for best
     # quality-at-speed; falls back to int2, then builds int2 on demand.
-    fullspeed)   want="$int2"; dt="int2"; order="$mixed $int2 $int4" ;;
+    fullspeed)   want="$int2"; dt="int2"; order="$mixed $int2 $int4fse $int4" ;;
     fullquality) want="";      dt="";     order="" ;;   # bf16 handled below
-    *)           want="$int4"; dt="int4"; order="$int4 $mixed $int2" ;;
+    # balanced prefers the FSE-compressed int4 (fewer bytes streamed) if present.
+    *)           want="$int4"; dt="int4"; order="$int4fse $int4 $mixed $int2" ;;
   esac
-  # A ready-made mixed checkpoint wins for fullspeed (no auto-build needed).
   if [ "$profile" = "fullspeed" ] && [ -f "$mixed/config.json" ]; then echo "$mixed"; return; fi
+  if [ "$profile" != "fullquality" ] && [ -f "$int4fse/config.json" ]; then echo "$int4fse"; return; fi
   local bf16; bf16="$(find_bf16)"
   if [ "$profile" = "fullquality" ]; then
     [ -n "$bf16" ] && [ -f "$bf16/config.json" ] && { echo "$bf16"; return; }

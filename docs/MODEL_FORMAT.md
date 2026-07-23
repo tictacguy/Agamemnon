@@ -70,6 +70,21 @@ automatically:
 RAM (int8 → int4 → int2), so the model stays resident and decode becomes
 compute-bound instead of disk-bound.
 
+### FSE (lossless rANS) — `aga-fse-pack`
+
+`aga-fse-pack <int4-dir> <out-dir>` rewrites an int4 checkpoint with the **routed**
+expert weight tensors rANS-compressed: `X.weight` (U8 `[E, ebytes]`) becomes
+`X.weight.fse` (per-expert streams concatenated) + `X.weight.fse_off` (I64
+`[E+1]` offsets); scales/zeros/codebooks, shared experts, attention/norms/embed
+stay raw. `quant.json` gains `"fse":1`. int4 nibbles are near-white, so the coder
+hits ~1.37x (≈2.924 bpw on disk) — **~27% fewer bytes streamed per expert, and
+the decode is bit-identical to plain int4** (verified). On load the ExpertManager
+`pread`s each routed expert's stream and rANS-decodes it into a bounded LRU slab;
+the per-token dot then reads raw int4 from the slab. The codec (`aga/rans.hpp`)
+carries integrity seals (both rANS states + stream position must close cleanly),
+so a corrupt read fails loudly rather than silently. GPU offload is disabled under
+FSE (decoded slab pointers aren't stable for the pointer-keyed VRAM cache).
+
 The int4 expert path serves through an **integer int8×int4 dot** (activation
 quantized to int8 once per projection, dotted in the integer domain with the
 zero-point folded out) — the fast CPU kernel. `AGA_NO_I8ACT=1` reverts to the

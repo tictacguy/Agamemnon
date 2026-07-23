@@ -91,4 +91,7 @@ target_link_libraries(aga-run PRIVATE aga)
 add_executable(aga-serve engine/server/main.cpp)
 target_link_libraries(aga-serve PRIVATE aga)
 
-install(TARGETS aga-run aga-serve RUNTIME DESTINATION bin)
+add_executable(aga-fse-pack cli/fse_pack.cpp)
+target_link_libraries(aga-fse-pack PRIVATE aga)
+
+install(TARGETS aga-run aga-serve aga-fse-pack RUNTIME DESTINATION bin)

@@ -22,12 +22,14 @@ namespace aga {
 //   AGA_POS=none|rope|relative|alibi  override the positional scheme
 // Whichever one, when disabled, makes the output coherent is the wrong reconstruction.
 static bool g_no_sconv = false, g_no_qknorm = false, g_norm_plus1 = false, g_dump = false;
+static bool g_pilot = true;  // cross-layer router-pilot prefetch (AGA_NO_PILOT disables)
 static std::string g_pos_override;
 static void load_debug_flags() {
   g_no_sconv = std::getenv("AGA_NO_SCONV") != nullptr;
   g_no_qknorm = std::getenv("AGA_NO_QKNORM") != nullptr;
   g_norm_plus1 = std::getenv("AGA_NORM_PLUS1") != nullptr;  // RMSNorm as x*(1+w) (Gemma-style)
   g_dump = std::getenv("AGA_DUMP") != nullptr;              // dump per-layer activations (pos 0)
+  g_pilot = std::getenv("AGA_NO_PILOT") == nullptr;
   if (const char* p = std::getenv("AGA_POS")) g_pos_override = p;
 }
 
@@ -257,6 +259,13 @@ std::unique_ptr<Model> Model::load(const std::string& model_dir) {
   if (!m->st_.has(m->lm_head_name_)) { m->lm_head_name_ = m->embed_name_; m->tied_lm_head_ = true; }
 
   m->experts_ = std::make_unique<ExpertManager>(&m->st_, cfg);
+
+  // FSE experts live in decoded slabs (reused buffers) — pointers aren't stable,
+  // so the pointer-keyed GPU MoE cache can't be used. Force the CPU path.
+  if (m->st_.experts_fse()) {
+    setenv("AGA_GPU", "0", 1);
+    AGA_INFO("fse: routed experts rANS-compressed; GPU offload disabled (CPU decode path)");
+  }
 
   // Adapt to the host and tell the user the plan (cache sizing, I/O vs compute,
   // whether int4 would help).
@@ -551,6 +560,14 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
     }
     add_inplace(seq.x_.data(), seq.xb2_.data(), cfg.hidden_size);
 
+    // Pilot: while this layer's MLP/MoE is about to run, warm the NEXT MoE
+    // layer's likely experts in the background (a layer of lead time).
+    if (g_pilot && prefetch_enabled_) {
+      int64_t nl = l + 1;
+      while (nl < cfg.n_layers && !cfg.layer_is_moe(nl)) ++nl;
+      if (nl < cfg.n_layers) pilot_prefetch(nl, seq.x_.data());
+    }
+
     // MLP/MoE branch: norm -> ffn -> sconv(on the OUTPUT) -> residual add.
     rmsnorm(seq.xb_.data(), seq.x_.data(), mnorm.data(), cfg.hidden_size, cfg.rms_norm_eps);
     if (cfg.layer_is_moe(l)) moe_layer(seq, l, seq.xb_.data(), seq.moe_.data());
@@ -587,6 +604,33 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
   }
 
   seq.pos_++;
+}
+
+// Cross-layer pilot prefetch: approximate the next MoE layer's router on the
+// current hidden state (a proxy for that layer's true input) and warm its likely
+// experts in the background while the current layer still computes — a whole
+// layer of lead time, so the resident cache can stay small. Best-effort; wrong
+// guesses only waste some prefetch bandwidth, never affect correctness.
+void Model::pilot_prefetch(int64_t layer, const float* hidden) {
+  const ModelConfig& cfg = cfg_;
+  const int64_t n_exp = cfg.n_routed_experts, k = cfg.n_active_experts;
+  std::vector<float> mn(cfg.hidden_size), nrm;
+  dequant_norm(stw(layer_name(layer, "mlp_norm.weight")), nrm);
+  rmsnorm(mn.data(), hidden, nrm.data(), cfg.hidden_size, cfg.rms_norm_eps);
+  std::vector<float> logits(n_exp + cfg.n_shared_experts);
+  linear(stw(layer_name(layer, "mlp.gate.weight")), mn.data(), logits.data());
+  std::vector<float> sel(n_exp);
+  for (int64_t e = 0; e < n_exp; ++e) sel[e] = 1.0f / (1.0f + std::exp(-logits[e]));
+  { std::string bn = layer_name(layer, "mlp.gate.bias");
+    if (cfg.router_has_bias && st_.has(bn)) {
+      std::vector<float> bias; dequant_1d(stw(bn), bias);
+      for (int64_t e = 0; e < n_exp && e < (int64_t)bias.size(); ++e) sel[e] += bias[e];
+    } }
+  std::vector<int64_t> idx(n_exp);
+  for (int64_t i = 0; i < n_exp; ++i) idx[i] = i;
+  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                    [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
+  for (int64_t i = 0; i < k; ++i) experts_->prefetch(layer, idx[i]);
 }
 
 // ---------------------------------------------------------------------------

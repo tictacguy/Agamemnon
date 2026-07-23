@@ -83,6 +83,14 @@ quality where it matters. Calibrate usage (`aga-run --freq-out`), build the
 hot/cold checkpoint (`quantize.py --mixed --freq …`), and `agamemnon chat
 fullspeed` uses it automatically. This is the lever that best beats the RAM wall.
 
+**Lossless FSE compression.** int4 nibbles are near-white, so an order-0 rANS
+coder (`aga-fse-pack models/inkling-int4 models/inkling-int4-fse`) shrinks the
+routed-expert bytes ~1.37× — **~27% fewer bytes streamed off disk, bit-identical
+to plain int4** (verified). Experts decode into a bounded LRU slab on acquire;
+`agamemnon chat balanced` uses an `inkling-int4-fse` checkpoint automatically when
+present. Since the disk I/O is the decode bottleneck when the expert set spills
+RAM, this directly buys speed at zero quality cost.
+
 The practical upshot: the hot experts and the KV cache stay close to the compute,
 the long tail stays on disk, and the machine only pays for the sparsity it uses.
 
@@ -118,7 +126,7 @@ each on its own port so you can run them side by side):
 | profile | weights | what it does | when |
 |---|---|---|---|
 | **`fullspeed`** | int2 (or mixed) | smallest experts → whole set resident in RAM, 95% cache | maximum tokens/sec (fits RAM) |
-| **`balanced`** *(default)* | int4 | int4 experts, 90% RAM cache, GPU offload if a CUDA build sees a GPU | best speed at int4 quality |
+| **`balanced`** *(default)* | int4 (FSE) | int4 experts (prefers a lossless `inkling-int4-fse`, -27% disk I/O), 90% RAM cache, GPU offload if a CUDA build sees a GPU | best speed at int4 quality |
 | **`fullquality`** | bf16 | point at the bf16 checkpoint, no precision loss | maximum quality, slowest |
 
 ```bash

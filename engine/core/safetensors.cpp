@@ -59,8 +59,9 @@ bool SafeTensors::open_dir(const std::string& dir) {
       if (Json::try_parse(ss.str(), q, err)) {
         eq_dtype_ = dtype_from_string(q.get_string("expert_qtype", "unknown"));
         eq_group_ = static_cast<int>(q.get_int("group_size", 0));
-        AGA_INFO("safetensors: experts quantized to %s (group_size=%d)",
-                 dtype_to_string(eq_dtype_), eq_group_);
+        eq_fse_ = q.get_int("fse", 0) != 0;
+        AGA_INFO("safetensors: experts quantized to %s (group_size=%d)%s",
+                 dtype_to_string(eq_dtype_), eq_group_, eq_fse_ ? " + rANS (fse)" : "");
       }
     }
   }

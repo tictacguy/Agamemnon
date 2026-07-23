@@ -74,6 +74,8 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
   result.finish_reason = "length";
 
   auto gt0 = clock::now();
+  auto st_before = engine.expert_stats();
+  std::vector<double> step_ms;  // per-token decode latency, for the tail detector
   for (int step = 0; step < opts.max_tokens; ++step) {
     int next = sampler.sample(logits.data(), cfg.vocab_size, history);
     if (is_stop(next)) { result.finish_reason = "stop"; break; }
@@ -88,12 +90,33 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
     if (engine.position() >= engine.max_context() - 1) { result.finish_reason = "length"; break; }
     auto tt = clock::now();
     engine.forward(next, logits.data());
-    AGA_INFO("decode %d/%d (%.2fs/tok)", step + 1, opts.max_tokens,
-             std::chrono::duration<double>(clock::now() - tt).count());
+    double dt = std::chrono::duration<double>(clock::now() - tt).count();
+    step_ms.push_back(dt * 1e3);
+    AGA_INFO("decode %d/%d (%.2fs/tok)", step + 1, opts.max_tokens, dt);
   }
   double gs = std::chrono::duration<double>(clock::now() - gt0).count();
   AGA_INFO("generated %d tokens in %.1fs (%.2f tok/s)", result.completion_tokens, gs,
            result.completion_tokens / (gs > 0 ? gs : 1));
+
+  // I/O telemetry for the decode phase: is it stalling on cold expert loads, and
+  // are the streamed reads overlapping compute?
+  if (!step_ms.empty()) {
+    std::vector<double> s = step_ms;
+    std::sort(s.begin(), s.end());
+    auto pct = [&](double p) { return s[std::min(s.size() - 1, (size_t)(p * s.size()))]; };
+    auto sa = engine.expert_stats();
+    const int nt = result.completion_tokens > 0 ? result.completion_tokens : 1;
+    const uint64_t loads = sa.misses - st_before.misses;
+    const uint64_t acqs = sa.acquires - st_before.acquires;
+    const uint64_t hits = sa.hits - st_before.hits;
+    const double gb = (double)(sa.bytes_streamed - st_before.bytes_streamed) / 1e9;
+    AGA_INFO("decode latency ms: p50=%.0f p90=%.0f p99=%.0f max=%.0f%s",
+             pct(0.50), pct(0.90), pct(0.99), s.back(),
+             pct(0.99) > 3 * pct(0.50) ? "  (cold-load tail — warm up / raise the cache / pin)" : "");
+    AGA_INFO("decode experts: hit %.0f%% (%llu/%llu) | %.1f loads/tok | %.2f GB streamed (%.1f MB/tok)",
+             acqs ? 100.0 * hits / acqs : 100.0, (unsigned long long)hits, (unsigned long long)acqs,
+             (double)loads / nt, gb, gb * 1e3 / nt);
+  }
   return result;
 }
 
