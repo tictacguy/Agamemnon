@@ -118,8 +118,16 @@ if [ "$DO_BUILD" = "1" ]; then
   if [ "$HAVE_CUDA" = "1" ] && command -v nvcc >/dev/null 2>&1; then
     [ "$(ask 'Build the CUDA backend? (y/n)' y)" = "y" ] && CUDA_FLAG="-DAGA_CUDA=ON"
   fi
-  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $CUDA_FLAG >/dev/null
-  cmake --build build -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" >/dev/null
+  # Build to a log; only surface it on failure. The CUDA device linker (nvlink)
+  # prints harmless "Skipping incompatible librt/libpthread/libdl" warnings — it's
+  # skipping host-only static libs it doesn't need — so we filter those out even
+  # from the failure dump to avoid alarming noise.
+  BLOG="$ROOT/build.log"
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $CUDA_FLAG >"$BLOG" 2>&1 || { grep -vE 'nvlink warning : Skipping incompatible' "$BLOG" | tail -30; die "cmake configure failed (see $BLOG)"; }
+  if ! cmake --build build -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" >>"$BLOG" 2>&1; then
+    grep -vE 'nvlink warning : Skipping incompatible' "$BLOG" | tail -30
+    die "build failed (see $BLOG)"
+  fi
   ui ok "built aga-run, aga-serve, aga-fse-pack ($CUDA_FLAG)"
 else
   ui warn "skipping build"

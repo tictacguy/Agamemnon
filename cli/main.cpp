@@ -227,14 +227,26 @@ static int evaluate(InferenceEngine& engine, const Tokenizer& tok,
   const int N = (int)ids.size();
   if (N < 4) { std::fprintf(stderr, "[eval] passage tokenized too short\n"); return 1; }
 
-  std::fprintf(stderr, "[eval] measuring perplexity over %d tokens, then decoding %d...\n",
-               N, decode_tokens);
+  // Each section is printed the moment it's ready (stdout), and a live counter
+  // streams to stderr while the slow phases run — so on an I/O-bound box the user
+  // sees continuous progress instead of a multi-minute silent hang.
+  const bool tty = isatty(fileno(stderr));
+  std::printf("\n┌─ agamemnon evaluate ────────────────────────────────────────\n");
+  std::printf("│ model      %s\n", model_dir.c_str());
+  std::printf("│ backend    %s\n", engine.device());
+  std::printf("│ arch       %lld layers · hidden %lld · %lld routed experts (top-%lld) + %lld shared\n",
+              (long long)cfg.n_layers, (long long)cfg.hidden_size,
+              (long long)cfg.n_routed_experts, (long long)cfg.n_active_experts,
+              (long long)cfg.n_shared_experts);
+  std::printf("├─ quality ───────────────────────────────────────────────────\n");
+  std::fflush(stdout);
 
   // --- Quality: perplexity via teacher forcing (feed the true tokens) ---
   const int64_t ctx = std::min<int64_t>(cfg.max_seq_len, N + decode_tokens + 8);
   engine.reset(ctx);
   std::vector<float> logits(cfg.vocab_size);
   double nll = 0.0; int cnt = 0;
+  auto pt0 = clock::now();
   for (int i = 0; i < N; ++i) {
     engine.forward(ids[i], logits.data());
     if (i + 1 < N) {
@@ -245,11 +257,21 @@ static int evaluate(InferenceEngine& engine, const Tokenizer& tok,
       for (int v = 0; v < cfg.vocab_size; ++v) se += std::exp((double)L[v] - m);
       nll += (m + std::log(se)) - (double)L[ids[i + 1]];  // -log p(true next)
       ++cnt;
+      double secs = std::chrono::duration<double>(clock::now() - pt0).count();
+      std::fprintf(stderr, "%s  perplexity  %d/%d tokens  (ppl so far %.2f, %.2f tok/s)%s",
+                   tty ? "\r\033[K" : "", i + 1, N - 1, std::exp(nll / cnt),
+                   secs > 0 ? (i + 1) / secs : 0.0, tty ? "" : "\n");
+      std::fflush(stderr);
     }
   }
   double ppl = cnt ? std::exp(nll / cnt) : 0.0;
+  if (tty) std::fprintf(stderr, "\r\033[K");
+  std::printf("│ perplexity %.3f   (fixed passage; lower is better; compare across quant)\n", ppl);
+  std::printf("├─ throughput ────────────────────────────────────────────────\n");
+  std::fflush(stdout);
 
-  // --- Throughput: real decode path (batched prefill + speculative decode) ---
+  // --- Throughput: real decode path (batched prefill + speculative decode). It
+  // logs its own prefill/decode progress to stderr via the INFO logger. ---
   GenerationOptions g;
   g.max_tokens = decode_tokens;
   g.sampling.temperature = 0.0f;   // greedy: deterministic, comparable
@@ -260,23 +282,6 @@ static int evaluate(InferenceEngine& engine, const Tokenizer& tok,
   const double decode_tps = r.decode_s > 0 ? r.completion_tokens / r.decode_s : 0.0;
   const size_t total_experts =
       (size_t)(cfg.n_layers - cfg.first_k_dense) * cfg.n_routed_experts;
-
-  // --- Scorecard (stdout, so it can be captured/compared) ---
-  std::printf("\n");
-  std::printf("┌─ agamemnon evaluate ────────────────────────────────────────\n");
-  std::printf("│ model      %s\n", model_dir.c_str());
-  std::printf("│ backend    %s\n", engine.device());
-  std::printf("│ arch       %lld layers · hidden %lld · %lld routed experts (top-%lld) + %lld shared\n",
-              (long long)cfg.n_layers, (long long)cfg.hidden_size,
-              (long long)cfg.n_routed_experts, (long long)cfg.n_active_experts,
-              (long long)cfg.n_shared_experts);
-  std::printf("│ resident   %zu / %zu experts cached (%.0f%%)%s\n",
-              std::min(st.resident, total_experts), total_experts,
-              total_experts ? 100.0 * std::min(st.resident, total_experts) / total_experts : 100.0,
-              st.resident >= total_experts ? "  — full set fits (compute-bound)" : "  — streams the rest (I/O-bound)");
-  std::printf("├─ quality ───────────────────────────────────────────────────\n");
-  std::printf("│ perplexity %.3f   (fixed passage; lower is better; compare across quant)\n", ppl);
-  std::printf("├─ throughput ────────────────────────────────────────────────\n");
   std::printf("│ prefill    %.2f tok/s   (%d tokens in %.2fs, batched expert-major)\n",
               prefill_tps, N, r.prefill_s);
   std::printf("│ decode     %.2f tok/s   (%d tokens in %.2fs)\n",
@@ -288,6 +293,10 @@ static int evaluate(InferenceEngine& engine, const Tokenizer& tok,
               r.tokens_per_forward > 1.05 ? "  (amortizing expert I/O)" : "");
   std::printf("│ expert I/O %.0f%% cache hit · %.2f GB streamed during decode\n",
               100.0 * r.expert_hit_rate, r.decode_gb_streamed);
+  std::printf("│ resident   %zu / %zu experts cached (%.0f%%)%s\n",
+              std::min(st.resident, total_experts), total_experts,
+              total_experts ? 100.0 * std::min(st.resident, total_experts) / total_experts : 100.0,
+              st.resident >= total_experts ? "  — full set fits (compute-bound)" : "  — streams the rest (I/O-bound)");
   std::printf("└──────────────────────────────────────────────────────────────\n");
   std::fflush(stdout);
   return 0;

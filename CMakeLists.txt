@@ -98,6 +98,11 @@ if(AGA_CUDA)
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")  # e.g. sm_60 for a P100
   target_compile_definitions(aga PUBLIC AGA_HAVE_CUDA=1)
   target_link_libraries(aga PUBLIC CUDA::cudart)
+  # Note: with separable compilation the device linker (nvlink) is handed the
+  # host link libs (pthread/rt/dl) and prints harmless
+  #   "nvlink warning : Skipping incompatible '.../librt.a' ... for -lrt"
+  # It is skipping host-only static archives it doesn't need for the device link;
+  # the build is unaffected. setup.sh filters these from its output.
   message(STATUS "agamemnon: CUDA backend ENABLED (arch: ${CMAKE_CUDA_ARCHITECTURES})")
 else()
   message(STATUS "agamemnon: CUDA backend disabled (CPU-only build)")
