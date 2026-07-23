@@ -82,11 +82,16 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
   // Sampler mutates in place), so the output is bit-identical to plain decode for
   // greedy and distribution-identical for sampling. Gated on spec_capable()
   // (int4 experts, no short-conv state to unwind); AGA_NO_SPEC disables it.
-  const bool spec = engine.spec_capable() && !std::getenv("AGA_NO_SPEC");
+  // OPT-IN (AGA_SPEC=1): each round runs a batched forward of K+1 tokens with a
+  // per-position lm_head, and rejected drafts stream extra experts — so it only
+  // pays off when acceptance is high (repetitive/structured text) AND decode is
+  // I/O-bound. On free-form prose or compute-bound decode it is a net slowdown,
+  // so it is OFF by default; enable it and measure with `agamemnon evaluate`.
+  const bool spec = engine.spec_capable() && std::getenv("AGA_SPEC");
   int spec_k = 4;  // drafted tokens per round
   if (const char* c = std::getenv("AGA_SPEC_K")) { int v = std::atoi(c); if (v >= 0) spec_k = v; }
   const int max_ng = 3;  // longest context n-gram to match for the draft
-  AGA_INFO("decode: speculative %s (k=%d)", spec ? "on" : "off", spec ? spec_k : 0);
+  if (spec) AGA_INFO("decode: speculative on (k=%d)", spec_k);
 
   auto gt0 = clock::now();
   auto st_before = engine.expert_stats();

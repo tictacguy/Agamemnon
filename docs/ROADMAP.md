@@ -203,9 +203,13 @@ whole bank, so you want as many resident as fit + fast streaming for the rest.)
       mutates), so output is bit-identical to plain decode for greedy and
       distribution-identical for sampling (verified). KV cursor rewinds on a
       partial reject; an EMA throttle pauses drafting when acceptance drops (a
-      rejected draft still streams its experts), re-probing periodically. Gated on
-      int4 experts + no short-conv state (`spec_capable()`); `AGA_NO_SPEC` /
-      `AGA_SPEC_K` tune it. Next: an actual draft model for free-form prose (where
+      rejected draft still streams its experts), re-probing periodically. **OFF by
+      default** (`AGA_SPEC=1` to enable) — each round costs a K+1-token forward
+      with a per-position lm_head and rejected drafts load extra experts, so it
+      only wins when acceptance is high AND decode is I/O-bound; it's a net
+      slowdown on prose / compute-bound decode. Gated on int4 experts + no
+      short-conv state (`spec_capable()`); `AGA_SPEC_K` sets the draft length.
+      Next: an actual draft model for free-form prose (where
       prompt-lookup rarely fires).
 - Draft-model integration (small model proposes; Inkling verifies batched)
 - Compression-aware loading (decompress on the copy path)

@@ -34,6 +34,7 @@ static std::string g_pos_override;
 // valid distribution. 0/unset => the trained k (no change). Measure with evaluate.
 static int64_t g_topk = 0;
 static double g_topp = 0.0;
+static bool g_topk_on = false;  // fast path: skip effective_topk entirely when unset
 static void load_debug_flags() {
   g_no_sconv = std::getenv("AGA_NO_SCONV") != nullptr;
   g_no_qknorm = std::getenv("AGA_NO_QKNORM") != nullptr;
@@ -43,6 +44,7 @@ static void load_debug_flags() {
   if (const char* p = std::getenv("AGA_POS")) g_pos_override = p;
   if (const char* k = std::getenv("AGA_TOPK")) { long v = std::atol(k); if (v > 0) g_topk = v; }
   if (const char* p = std::getenv("AGA_TOPP")) { double v = std::atof(p); if (v > 0 && v < 1) g_topp = v; }
+  g_topk_on = (g_topk > 0 || g_topp > 0.0);
 }
 
 // logsigmoid, used both for the combining weights and the adaptive-k cutoff.
@@ -480,7 +482,7 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
                     [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
   idx.resize(k);
   // Optionally run fewer experts (AGA_TOPK / AGA_TOPP) — streams fewer per token.
-  idx.resize(effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }));
+  if (g_topk_on) idx.resize(effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }));
   const int64_t kr = (int64_t)idx.size();  // routed experts actually run this token
 
   // The moment the router picks, kick the async load of this token's routed
@@ -665,7 +667,7 @@ void Model::pilot_prefetch(int64_t layer, const float* hidden) {
   std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
                     [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
   // Prefetch only what the router will actually run (respects AGA_TOPK/TOPP).
-  const int64_t kr = effective_topk(k, [&](int64_t i) { return logits[idx[i]]; });
+  const int64_t kr = g_topk_on ? effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }) : k;
   for (int64_t i = 0; i < kr; ++i) experts_->prefetch(layer, idx[i]);
 }
 
@@ -715,7 +717,7 @@ void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
     for (int64_t i = 0; i < n_exp; ++i) idx[i] = i;
     std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
                       [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
-    const int64_t kr = effective_topk(k, [&](int64_t i) { return logits[idx[i]]; });
+    const int64_t kr = g_topk_on ? effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }) : k;
     const int64_t kt = kr + n_shared;
     std::vector<float> lp;
     lp.reserve(kt);

@@ -353,9 +353,9 @@ The checkpoint is auto-resolved from the profile; a missing quantized tier is
 built on demand from the bf16 source.
 
 TUNING (env): AGA_TOPK=N run fewer routed experts/token (e.g. 3 → ~20B active,
-        less disk I/O); AGA_TOPP=p adaptive version; AGA_NO_SPEC disable
-        speculative decoding; AGA_SPEC_K=N its draft length. Compare with
-        'agamemnon evaluate'.
+        less disk I/O); AGA_TOPP=p adaptive version; AGA_SPEC=1 enable speculative
+        decoding (off by default; only helps I/O-bound + repetitive text),
+        AGA_SPEC_K=N its draft length. Compare with 'agamemnon evaluate'.
 EOF
     [ -z "$cmd" ] && exit 1 || exit 0
     ;;

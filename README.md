@@ -94,16 +94,18 @@ at zero quality cost.
 The practical upshot: the hot experts and the KV cache stay close to the compute,
 the long tail stays on disk, and the machine only pays for the sparsity it uses.
 
-**Speculative decoding (batched verify).** Because decode is bound by *loading
-experts*, not by math, the engine drafts a short continuation from the context
-(most-recent n-gram match — no draft model) and **verifies it in one expert-major
-batched pass**: K+1 tokens then share a single round of expert I/O. It's exact —
-a draft is accepted only when it equals the token the model itself would produce,
-so greedy output is bit-identical to plain decode and sampling is
-distribution-identical (verified). An adaptive throttle pauses drafting when
-acceptance drops (so it never *costs* I/O on unpredictable text) and re-engages on
-repetitive spans — code, JSON, quoted text — where it pays the most. `AGA_NO_SPEC`
-disables it; `AGA_SPEC_K` sets the draft length.
+**Speculative decoding (batched verify, opt-in `AGA_SPEC=1`).** The engine can
+draft a short continuation from the context (most-recent n-gram match — no draft
+model) and **verify it in one expert-major batched pass**, so K+1 tokens share a
+single round of expert I/O. It's exact — a draft is accepted only when it equals
+the token the model itself would produce, so greedy output is bit-identical to
+plain decode and sampling is distribution-identical (verified). But each round
+runs a K+1-token forward with a per-position `lm_head`, and rejected drafts stream
+extra experts, so it only pays off when acceptance is high (repetitive/structured
+text) **and** decode is I/O-bound — on free-form prose or compute-bound decode
+it's a net slowdown. Hence it's **off by default**; turn it on with `AGA_SPEC=1`
+(`AGA_SPEC_K` sets the draft length) and compare with `agamemnon evaluate`. An
+adaptive throttle still pauses drafting when acceptance drops.
 
 **Fewer active experts (`AGA_TOPK` / `AGA_TOPP`).** Inkling is trained top-6
 routed. Running fewer experts per token streams fewer of them from disk — the
@@ -121,9 +123,10 @@ to the trained value or unset for no change.
 does (pick a quantization whose experts fit — that's what `--dtype auto` and the
 `fullspeed` profile aim for), decode is compute-bound and fast; when the set is
 larger than RAM, decode is bound by streaming the cold experts from disk no matter
-how fast the math is. Speculative decoding amortizes that streaming over several
-tokens; prefill scales with the batched expert-major path; a GPU accelerates
-whatever experts fit in VRAM.
+how fast the math is. Prefill scales with the batched expert-major path; a GPU
+accelerates whatever experts fit in VRAM; and when decode is I/O-bound on
+repetitive text, opt-in speculative decoding (`AGA_SPEC=1`) can amortize the
+streaming over several tokens.
 
 ## Getting it running
 
