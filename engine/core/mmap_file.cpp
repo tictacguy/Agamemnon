@@ -144,9 +144,12 @@ void MmapFile::warm(size_t offset, size_t len) const {
   if (fd_ < 0 || offset >= size_) return;
   if (offset + len > size_) len = size_ - offset;
 #if defined(AGA_HAVE_URING)
-  // Deep-queue async path (Linux). AGA_NO_URING forces the pread fallback.
-  static const bool uring_off = std::getenv("AGA_NO_URING") != nullptr;
-  if (!uring_off && warm_uring(fd_, offset, len)) return;
+  // Deep-queue async path (Linux). OPT-IN (AGA_URING=1): a deep io_uring queue
+  // (up to 128 concurrent reads across the prefetch pool) can pipeline a fast
+  // NVMe drive, but can also THRASH a RAID/HDD array vs sequential pread — so the
+  // proven pread path is the default; enable io_uring only where it's a measured win.
+  static const bool uring_on = std::getenv("AGA_URING") != nullptr;
+  if (uring_on && warm_uring(fd_, offset, len)) return;
 #endif
   static thread_local std::vector<char> buf;
   constexpr size_t kChunk = 1u << 20;  // 1 MiB sequential reads

@@ -154,9 +154,11 @@ whole bank, so you want as many resident as fit + fast streaming for the rest.)
       reused once its read completes) — the device sees a deep queue and pipelines
       the reads instead of the serial 1 MiB `pread` loop. Optional + guarded:
       CMake `find_library(uring)` sets `AGA_HAVE_URING` (Linux only); absent →
-      pread fallback; `AGA_NO_URING` forces the fallback at runtime. Syntax-checked
-      against the liburing API; **runtime perf to be validated on the x86 target**
-      (can't be exercised on the ARM/macOS dev box). Next: extend to a
+      pread fallback. **OPT-IN at runtime (`AGA_URING=1`)** — a deep queue (up to
+      128 concurrent reads across the prefetch pool) pipelines a fast NVMe but can
+      *thrash* a RAID/HDD array vs sequential pread, so pread is the default until
+      io_uring is a measured win on the target. Syntax-checked against the liburing
+      API; **perf to be validated on the x86 target**. Next: extend to a
       **pread-into-slab** expert cache so the whole expert path drops mmap faults.
 - [x] **FSE (rANS) compression of int4 experts** (`aga-fse-pack`): an order-0 rANS
       byte coder losslessly shrinks the routed-expert int4 bytes (~1.37x, near the

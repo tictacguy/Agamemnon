@@ -80,9 +80,9 @@ ui ok "python3 $(python3 --version 2>&1 | awk '{print $2}')"
 # io_uring (Linux) gives the expert prefetcher deep-queue async reads (optional).
 if [ "$(uname -s)" = "Linux" ]; then
   if [ -f /usr/include/liburing.h ] || ls /usr/lib*/liburing.so* >/dev/null 2>&1; then
-    ui ok "liburing present — io_uring async expert reads enabled"
+    ui ok "liburing present — io_uring available (opt-in: AGA_URING=1; best on NVMe)"
   else
-    ui warn "liburing not found — 'apt install liburing-dev' speeds expert streaming"
+    ui note "liburing not found (optional; io_uring async reads, opt-in AGA_URING=1)"
   fi
 fi
 

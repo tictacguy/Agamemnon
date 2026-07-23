@@ -67,7 +67,7 @@ ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size
   if (const char* e = std::getenv("AGA_PREFETCH_THREADS")) { int v = std::atoi(e); if (v >= 0) pf = v; }
   for (int i = 0; i < pf; ++i) pf_threads_.emplace_back([this] { prefetch_worker(); });
 #if defined(AGA_HAVE_URING)
-  const char* how = std::getenv("AGA_NO_URING") ? "pread warm" : "io_uring async, depth 16";
+  const char* how = std::getenv("AGA_URING") ? "io_uring async, depth 16 (AGA_URING)" : "pread warm";
 #else
   const char* how = "pread warm";
 #endif

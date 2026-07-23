@@ -360,7 +360,8 @@ built on demand from the bf16 source.
 TUNING (env): AGA_TOPK=N run fewer routed experts/token (e.g. 3 → ~20B active,
         less disk I/O); AGA_TOPP=p adaptive version; AGA_SPEC=1 enable speculative
         decoding (off by default; only helps I/O-bound + repetitive text),
-        AGA_SPEC_K=N its draft length. Compare with 'agamemnon evaluate'.
+        AGA_SPEC_K=N its draft length; AGA_URING=1 io_uring async reads (opt-in,
+        best on NVMe). Compare with 'agamemnon evaluate'.
 EOF
     [ -z "$cmd" ] && exit 1 || exit 0
     ;;

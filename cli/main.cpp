@@ -169,6 +169,7 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
     // Stream the reply.
     std::fprintf(stderr, "Inkling> "); std::fflush(stderr);
     int gen = 0; std::string reply;
+    auto es0 = engine.expert_stats();  // to report decode expert-I/O below
     auto td0 = clock::now();
     for (int step = 0; step < opts.max_tokens; ++step) {
       int next = sampler.sample(logits.data(), cfg.vocab_size, history);
@@ -185,12 +186,20 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
       feed(close, false, false); }
 
     std::fputc('\n', stdout); std::fflush(stdout);
+    // Expert-I/O for this turn's decode — the number that explains decode speed:
+    // low hit% + high GB/tok = streaming cold experts from disk (I/O-bound).
+    auto es1 = engine.expert_stats();
+    const uint64_t acq = es1.acquires - es0.acquires, hit = es1.hits - es0.hits;
+    const double gb = (double)(es1.bytes_streamed - es0.bytes_streamed) / 1e9;
     std::fprintf(stderr,
         "  --- %d prompt tok in %.1fs (%.2f tok/s prefill) | %d gen tok in %.1fs "
-        "(%.2f tok/s) | total %.1fs | ctx %lld/%lld ---\n\n",
+        "(%.2f tok/s) | ctx %lld/%lld\n"
+        "      experts: %.0f%% cache hit · %.2f GB streamed (%.2f MB/tok)%s ---\n\n",
         (int)ids.size(), prefill_s, ids.size() / (prefill_s > 0 ? prefill_s : 1),
-        gen, decode_s, gen / (decode_s > 0 ? decode_s : 1), prefill_s + decode_s,
-        (long long)engine.position(), (long long)max_ctx);
+        gen, decode_s, gen / (decode_s > 0 ? decode_s : 1),
+        (long long)engine.position(), (long long)max_ctx,
+        acq ? 100.0 * hit / acq : 100.0, gb, gen ? gb * 1e3 / gen : 0.0,
+        (acq && 100.0 * hit / acq < 80.0) ? "  ← I/O-bound: try int4-fse / AGA_TOPK=3 / int2" : "");
     if (watch) render_live_heatmap(engine);  // show the routing schema evolve
   }
   std::fprintf(stderr, "\n  bye.\n");
