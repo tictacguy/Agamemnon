@@ -13,6 +13,9 @@ Subcommands:
     warn   "message"            warning line
     err    "message"            error line
     panel  "title" "body"       framed panel
+    menu   "title" "k|label|desc" ...   framed numbered menu
+    note   "message"            dim indented line
+    kv     "label" "value" "hint"       status line
     done   "OUT_DIR" "PORT"     final "how to run" card
 """
 import os
@@ -111,6 +114,48 @@ def cmd_panel(title, body):
         print(f"\n[{title}]\n{body}\n")
 
 
+def cmd_menu(title, *opts):
+    """Render a framed numbered menu. Each opt is "key|label|desc"."""
+    rows = []
+    for o in opts:
+        parts = (o.split("|") + ["", "", ""])[:3]
+        rows.append((parts[0], parts[1], parts[2]))
+    if _HAVE_RICH:
+        from rich.table import Table
+        t = Table(show_header=False, box=None, padding=(0, 3, 0, 1))
+        t.add_column(justify="right", style=f"bold {GOLD}", no_wrap=True)
+        t.add_column(style="bold")
+        t.add_column(style=STEEL)
+        for k, l, d in rows:
+            t.add_row(k, l, d)
+        console.print()
+        console.print(Panel(t, title=Text(title, style=f"bold {GOLD}"),
+                            title_align="left", border_style=STEEL, expand=False))
+    else:
+        print(f"\n[{title}]")
+        for k, l, d in rows:
+            print(f"  {k}) {l}" + (f"  — {d}" if d else ""))
+
+
+def cmd_note(msg):
+    """A dim, indented informational line."""
+    if _HAVE_RICH:
+        console.print(f"  [dim]{msg}[/dim]")
+    else:
+        print(f"  {msg}")
+
+
+def cmd_kv(label, value, hint=""):
+    """A right-aligned key / bold value / dim hint status line."""
+    if _HAVE_RICH:
+        line = f"  [dim]{label:<14}[/dim] [bold]{value}[/bold]"
+        if hint:
+            line += f"  [dim]{hint}[/dim]"
+        console.print(line)
+    else:
+        print(f"  {label:<14} {value}" + (f"  ({hint})" if hint else ""))
+
+
 def cmd_done(fast_dir, port, quality_dir=""):
     # fast_dir  = the checkpoint served for balanced/fullspeed (int4 if quantized,
     #             else the bf16 dir). quality_dir = the bf16 checkpoint for
@@ -156,6 +201,9 @@ def main():
         "warn": lambda: cmd_warn(rest[0]),
         "err": lambda: cmd_err(rest[0]),
         "panel": lambda: cmd_panel(rest[0], rest[1]),
+        "menu": lambda: cmd_menu(*rest),
+        "note": lambda: cmd_note(rest[0]),
+        "kv": lambda: cmd_kv(*rest[:3]),
         "done": lambda: cmd_done(*rest[:3]),
     }
     fn = fns.get(cmd)

@@ -79,17 +79,17 @@ fit activation-aware — quantize-time only, no runtime cost.
 **Mixed precision by popularity.** Because routing is skewed, `--mixed` keeps the
 *hot* experts (by measured usage) at int4 and the *cold* tail at int2 — ~int4
 quality at ~int2 average size, so a model that only fits at int2 keeps int4
-quality where it matters. Calibrate usage (`aga-run --freq-out`), build the
-hot/cold checkpoint (`quantize.py --mixed --freq …`), and `agamemnon chat
-fullspeed` uses it automatically. This is the lever that best beats the RAM wall.
+quality where it matters. `agamemnon build mixed` calibrates usage + activation
+importance and writes the hot/cold checkpoint in one step, and `agamemnon chat
+fullspeed` then uses it automatically. This is the lever that best beats the RAM wall.
 
 **Lossless FSE compression.** int4 nibbles are near-white, so an order-0 rANS
-coder (`aga-fse-pack models/inkling-int4 models/inkling-int4-fse`) shrinks the
-routed-expert bytes ~1.37× — **~27% fewer bytes streamed off disk, bit-identical
-to plain int4** (verified). Experts decode into a bounded LRU slab on acquire;
-`agamemnon chat balanced` uses an `inkling-int4-fse` checkpoint automatically when
-present. Since the disk I/O is the decode bottleneck when the expert set spills
-RAM, this directly buys speed at zero quality cost.
+coder (`agamemnon build int4-fse`) shrinks the routed-expert bytes ~1.37× —
+**~27% fewer bytes streamed off disk, bit-identical to plain int4** (verified).
+Experts decode into a bounded LRU slab on acquire; `agamemnon chat balanced` uses
+the `inkling-int4-fse` checkpoint automatically when present. Since the disk I/O
+is the decode bottleneck when the expert set spills RAM, this directly buys speed
+at zero quality cost.
 
 The practical upshot: the hot experts and the KV cache stay close to the compute,
 the long tail stays on disk, and the machine only pays for the sparsity it uses.
@@ -103,20 +103,33 @@ accelerates whatever experts fit in VRAM.
 
 ## Getting it running
 
-**One command does everything.** `setup.sh` is a single self-contained wizard:
-it checks your toolchain, builds the engine, detects your hardware (RAM, cores,
-GPU — and tells you whether VRAM will be used), locates Inkling in your
-HuggingFace cache **or downloads it**, offers to **quantize the experts** at the
-bit-width your RAM calls for (int8/int4/int2), and finally prints ready-to-run
-commands to start the server in each of the three serving profiles.
+**One command does everything.** Run `./setup.sh` after every clone or pull. It
+bootstraps (checks the toolchain, builds the engine, detects your hardware and
+recommends a profile, puts `agamemnon` on your PATH), then drops you into an
+**interactive menu** — chat, serve, build a checkpoint, add FSE, list what you
+have. Every menu action is a plain `agamemnon …` command, and the wizard prints
+each one as it runs it, so you learn the CLI by using it.
 
 ```bash
 git clone <your-fork-url> agamemnon && cd agamemnon
-./setup.sh            # everything: build → detect HW → get model → quantize → serve commands
+./setup.sh            # bootstrap, then the interactive menu (0 → 100)
+./setup.sh --yes      # non-interactive: bootstrap, auto-quantize, print how-to-run
+```
+
+Once bootstrapped, drive everything from the CLI directly:
+
+```bash
+agamemnon chat balanced        # talk to it (fullspeed | fullquality)
+agamemnon serve balanced --port 31020
+agamemnon build int4           # int8 | int2 | vq2 | auto
+agamemnon build int4-fse       # + lossless rANS, ~27% less disk I/O
+agamemnon build mixed          # hot int4 / cold int2, activation-aware
+agamemnon models               # list checkpoints (size + kind)
 ```
 
 **There is no conversion step** — the engine reads Inkling's native
-`config.json` + `*.safetensors` directly and streams the experts from disk.
+`config.json` + `*.safetensors` directly and streams the experts from disk. A
+missing quantized tier is also built on demand the first time a profile needs it.
 
 ### Serving profiles
 

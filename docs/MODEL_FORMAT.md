@@ -70,9 +70,10 @@ automatically:
 RAM (int8 → int4 → int2), so the model stays resident and decode becomes
 compute-bound instead of disk-bound.
 
-### FSE (lossless rANS) — `aga-fse-pack`
+### FSE (lossless rANS) — `agamemnon build int4-fse`
 
-`aga-fse-pack <int4-dir> <out-dir>` rewrites an int4 checkpoint with the **routed**
+`agamemnon build int4-fse` (which runs `aga-fse-pack <int4-dir> <out-dir>`, building
+the base int4 checkpoint first if needed) rewrites an int4 checkpoint with the **routed**
 expert weight tensors rANS-compressed: `X.weight` (U8 `[E, ebytes]`) becomes
 `X.weight.fse` (per-expert streams concatenated) + `X.weight.fse_off` (I64
 `[E+1]` offsets); scales/zeros/codebooks, shared experts, attention/norms/embed

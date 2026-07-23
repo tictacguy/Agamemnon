@@ -1,52 +1,56 @@
 #!/usr/bin/env bash
 #
-# agamemnon setup wizard — from a fresh clone to a running Inkling server.
+# agamemnon setup — from a fresh clone to a running Inkling, in one command.
 #
-#   ./setup.sh                 # interactive wizard (rich terminal UI)
-#   ./setup.sh --help          # options / non-interactive usage
+#   ./setup.sh              interactive: bootstraps, then an action menu (0→100)
+#   ./setup.sh --yes        non-interactive: bootstrap + auto-quantize + ready card
+#   ./setup.sh --help       options
+#
+# Run it after every `git clone` or `git pull`: it (re)builds the engine, puts
+# `agamemnon` on your PATH, then hands you a menu. Everything the menu does is a
+# plain `agamemnon …` command you can also run yourself — it prints each one.
 #
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------
 # Config (env-overridable)
-# ---------------------------------------------------------------------------
-SRC="${AGA_SRC:-}"                                 # existing HF checkpoint dir
-OUT="${AGA_OUT:-models/inkling}"                   # converted model dir
-DTYPE="${AGA_DTYPE:-}"                              # bf16 | int8 | int4 | nf4
-HF_ID="${AGA_MODEL_ID:-thinkingmachines/Inkling}"  # HF repo to pull if no local SRC
-PORT="${AGA_PORT:-31020}"   # exotic default port, override with AGA_PORT
-DO_BUILD=1; DO_CONVERT=1
+# --------------------------------------------------------------------------
+SRC="${AGA_SRC:-}"                                  # existing HF checkpoint dir
+HF_ID="${AGA_MODEL_ID:-thinkingmachines/Inkling}"   # HF repo to pull on demand
+PORT="${AGA_PORT:-31020}"                           # server port
+YES="${AGA_YES:-0}"                                 # non-interactive
+DO_BUILD=1
 
 for arg in "$@"; do
   case "$arg" in
     --help|-h)
       cat <<EOF
-agamemnon setup wizard
+agamemnon setup — bootstrap + interactive action menu
 
-Environment / flags:
+Usage:
+  ./setup.sh              interactive (recommended after every clone/pull)
+  ./setup.sh --yes        non-interactive (bootstrap, auto-quantize, print how-to-run)
+  ./setup.sh --skip-build don't (re)build the engine
+
+Environment:
   AGA_SRC=DIR        existing HuggingFace Inkling checkpoint (skips download)
-  AGA_MODEL_ID=REPO  HF repo to download (default thinkingmachines/Inkling)
-  AGA_OUT=DIR        output converted model dir      (default models/inkling)
-  AGA_DTYPE=int4     on-disk weight dtype: bf16|int8|int4|nf4
-  AGA_PORT=8080      server port
-  AGA_YES=1          accept all defaults (non-interactive)
-  --skip-build       do not (re)build the engine
-  --skip-convert     do not convert weights
+  AGA_MODEL_ID=REPO  HF repo to download (default $HF_ID)
+  AGA_PORT=N         server port (default $PORT)
+  AGA_YES=1          same as --yes
 EOF
       exit 0 ;;
+    --yes|-y) YES=1 ;;
     --skip-build) DO_BUILD=0 ;;
-    --skip-convert) DO_CONVERT=0 ;;
   esac
 done
 
-# ---------------------------------------------------------------------------
-# UI bootstrap: a venv with rich + rich-pixels so the wizard can paint the
-# Agamemnon hero image and styled step cards in the terminal. Degrades to plain
-# text if the packages can't be installed (offline, etc.).
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# UI bootstrap: a venv with rich + rich-pixels so the wizard can paint the hero
+# image, menus and styled cards. Degrades to plain text if unavailable (offline).
+# --------------------------------------------------------------------------
 VENV="$ROOT/.venv"
 if command -v python3 >/dev/null 2>&1; then
   [ -d "$VENV" ] || python3 -m venv "$VENV" >/dev/null 2>&1 || true
@@ -55,20 +59,25 @@ PY="$VENV/bin/python"; [ -x "$PY" ] || PY="python3"
 "$PY" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
 "$PY" -m pip install -q rich rich-pixels pillow >/dev/null 2>&1 || true
 
-ui() { "$PY" "$ROOT/tools/ui.py" "$@" 2>/dev/null || true; }
-ask() { # ask "prompt" "default"
+ui()  { "$PY" "$ROOT/tools/ui.py" "$@" 2>/dev/null || true; }
+die() { ui err "$1"; exit 1; }
+ask() { # ask "prompt" "default"  -> echoes the answer
   local p="$1" d="${2:-}" a
-  if [ "${AGA_YES:-0}" = "1" ]; then echo "$d"; return; fi
-  read -r -p "  $p${d:+ [$d]}: " a || true
+  if [ "$YES" = "1" ]; then echo "$d"; return; fi
+  read -r -p "  $p${d:+ [$d]}: " a </dev/tty || true
   echo "${a:-$d}"
 }
-die() { ui err "$1"; exit 1; }
+# Show and then run an agamemnon command, so the user learns the CLI by watching.
+run_aga() { ui note "\$ agamemnon $*"; "$ROOT/agamemnon" "$@"; }
 
+AGA="$ROOT/agamemnon"
+
+# ==========================================================================
+#  PART 1 — bootstrap (always runs)
+# ==========================================================================
 ui splash
 
-# ---------------------------------------------------------------------------
-ui step "1/6" "Checking toolchain"
-# ---------------------------------------------------------------------------
+ui step "1/5" "Toolchain"
 command -v cmake >/dev/null || die "cmake not found (install cmake >= 3.18)"
 ui ok "cmake $(cmake --version | head -1 | awk '{print $3}')"
 command -v c++ >/dev/null || die "no C++ compiler (install g++/clang++)"
@@ -76,9 +85,7 @@ ui ok "c++ compiler present"
 command -v python3 >/dev/null || die "python3 not found"
 ui ok "python3 $(python3 --version 2>&1 | awk '{print $2}')"
 
-# ---------------------------------------------------------------------------
-ui step "2/6" "Detecting hardware"
-# ---------------------------------------------------------------------------
+ui step "2/5" "Hardware"
 OS="$(uname -s)"
 if [ "$OS" = "Linux" ]; then
   RAM_GB=$(( $(grep MemTotal /proc/meminfo | awk '{print $2}') / 1024 / 1024 ))
@@ -87,28 +94,25 @@ else
   RAM_GB=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
   DISK_GB=$(df -g "$ROOT" | tail -1 | awk '{print $4}')
 fi
-ui ok "RAM: ${RAM_GB} GB    free disk: ${DISK_GB} GB"
+ui kv "RAM" "${RAM_GB} GB" "free disk ${DISK_GB} GB"
 
 HAVE_CUDA=0; VRAM_GB=0
 if command -v nvidia-smi >/dev/null 2>&1; then
   HAVE_CUDA=1
   NGPU=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l | tr -d ' ')
   VRAM_GB=$(( $(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1) / 1024 ))
-  ui ok "CUDA: ${NGPU}x $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1) (${VRAM_GB} GB each)"
+  ui kv "GPU" "${NGPU}x $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)" "${VRAM_GB} GB VRAM"
   command -v nvcc >/dev/null 2>&1 || ui warn "nvcc not on PATH — CUDA backend build may be skipped"
 else
-  ui warn "no NVIDIA GPU detected — building the CPU backend (works, just slower)"
+  ui kv "GPU" "none detected" "CPU backend (works, slower)"
 fi
+# Recommend a profile from RAM: does the int4 expert set (~230 GB) fit?
+if   [ "$RAM_GB" -ge 480 ]; then REC="balanced";  REC_WHY="int4 experts fit — best quality at speed"
+elif [ "$RAM_GB" -ge 120 ]; then REC="fullspeed"; REC_WHY="int2/mixed keeps the set resident and fast"
+else                             REC="fullspeed"; REC_WHY="smallest experts stream least on tight RAM"; fi
+ui kv "recommended" "$REC" "$REC_WHY"
 
-# Inkling's BF16 weights (~2 TB) live on SSD and stream on demand; the page
-# cache holds the hot working set in RAM. No conversion or quantization needed.
-if [ "$DISK_GB" -lt 2200 ]; then
-  ui warn "Inkling BF16 is ~2 TB on disk; you have ${DISK_GB} GB free"
-fi
-
-# ---------------------------------------------------------------------------
-ui step "3/6" "Building the engine"
-# ---------------------------------------------------------------------------
+ui step "3/5" "Engine"
 if [ "$DO_BUILD" = "1" ]; then
   CUDA_FLAG="-DAGA_CUDA=OFF"
   if [ "$HAVE_CUDA" = "1" ] && command -v nvcc >/dev/null 2>&1; then
@@ -116,91 +120,157 @@ if [ "$DO_BUILD" = "1" ]; then
   fi
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $CUDA_FLAG >/dev/null
   cmake --build build -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" >/dev/null
-  ui ok "built ./build/aga-run and ./build/aga-serve ($CUDA_FLAG)"
+  ui ok "built aga-run, aga-serve, aga-fse-pack ($CUDA_FLAG)"
 else
   ui warn "skipping build"
   CUDA_FLAG="$([ -f build/CMakeCache.txt ] && grep -q 'AGA_CUDA:BOOL=ON' build/CMakeCache.txt && echo -DAGA_CUDA=ON || echo -DAGA_CUDA=OFF)"
 fi
-
-# Put `agamemnon` on PATH (idempotent) whenever the binaries are present, so
-# `agamemnon chat fullspeed` works from anywhere after setup.
-if [ -x "$ROOT/build/aga-run" ]; then
-  "$ROOT/agamemnon" install 2>&1 | while read -r l; do ui ok "$l"; done || true
-fi
-
-# Report whether the GPU / VRAM will actually be used at serve time. VRAM offload
-# needs BOTH a CUDA build AND a detected GPU; otherwise it is pure CPU.
+[ -x "$ROOT/build/aga-run" ] || die "build did not produce ./build/aga-run"
+# Put `agamemnon` on PATH so `agamemnon chat` works from anywhere.
+"$AGA" install 2>&1 | while read -r l; do ui ok "$l"; done || true
 if [ "$CUDA_FLAG" = "-DAGA_CUDA=ON" ] && [ "$HAVE_CUDA" = "1" ]; then
-  ui ok "VRAM: ENABLED — ${VRAM_GB} GB will cache/offload experts (use --profile fullspeed or AGA_GPU=1)"
+  ui ok "VRAM offload ENABLED (${VRAM_GB} GB) — experts cache/offload to the GPU"
 elif [ "$HAVE_CUDA" = "1" ]; then
-  ui warn "VRAM: NOT USED — GPU present (${VRAM_GB} GB) but engine built CPU-only. Rebuild with the CUDA backend to use it."
-else
-  ui warn "VRAM: NOT USED — no NVIDIA GPU detected; running CPU-only."
+  ui warn "GPU present but engine built CPU-only — rebuild with the CUDA backend to use VRAM"
 fi
 
-# ---------------------------------------------------------------------------
-ui step "4/6" "Python tools environment"
-# ---------------------------------------------------------------------------
+ui step "4/5" "Python tools"
 "$PY" -m pip install -q numpy >/dev/null 2>&1 || true
-ui ok "numpy ready (torch/safetensors installed on demand for conversion)"
+ui ok "numpy ready (torch/safetensors pulled on demand when quantizing)"
 
-# ---------------------------------------------------------------------------
-ui step "5/6" "Locating Inkling"
-# ---------------------------------------------------------------------------
-# No conversion: the engine reads Inkling's native config.json + *.safetensors
-# directly and streams experts from disk. We only need to point at the checkpoint.
+ui step "5/5" "Model"
+# Locate a bf16 checkpoint locally (no auto-download — that's a menu choice).
 if [ -z "$SRC" ]; then
   "$PY" -m pip install -q huggingface_hub >/dev/null 2>&1 || true
   SRC="$("$PY" "$ROOT/tools/find_inkling.py" "$HF_ID" 2>/dev/null || true)"
-  [ -n "$SRC" ] && ui ok "found Inkling: $SRC"
 fi
-if [ -z "$SRC" ]; then
-  ui panel "Download" "Inkling not found locally. Pulling $HF_ID (~2 TB BF16). Set AGA_SRC=/path to skip."
-  SRC="$ROOT/hf_download/$(basename "$HF_ID")"
+[ -n "$SRC" ] && [ -f "$SRC/config.json" ] && export AGA_SRC="$SRC" || SRC=""
+if [ -n "$SRC" ]; then ui ok "bf16 checkpoint: $SRC"; else ui warn "no local bf16 checkpoint (menu can download it)"; fi
+run_aga models 2>&1 | while read -r l; do ui note "$l"; done || true
+
+# --------------------------------------------------------------------------
+# Helpers used by the menu
+# --------------------------------------------------------------------------
+have_servable() { # any checkpoint agamemnon can serve?
+  ls -d "$ROOT"/models/inkling*/config.json >/dev/null 2>&1 || { [ -n "$SRC" ]; }
+}
+download_model() {
+  ui panel "Download Inkling" "Pulling $HF_ID (~2 TB BF16). This is large and one-time.\nSet AGA_SRC=/path and re-run to skip."
+  [ "$(ask 'Download now? (y/n)' n)" = "y" ] || return 1
+  local dest="$ROOT/hf_download/$(basename "$HF_ID")"
   if command -v hf >/dev/null 2>&1; then
-    hf download "$HF_ID" --local-dir "$SRC" || die "download failed"
+    hf download "$HF_ID" --local-dir "$dest" || { ui err "download failed"; return 1; }
   else
-    "$PY" -c "from huggingface_hub import snapshot_download as d; print(d('$HF_ID', local_dir='$SRC'))" \
-      || die "download failed (install huggingface_hub, or set AGA_SRC to a local copy)"
+    "$PY" -c "from huggingface_hub import snapshot_download as d; print(d('$HF_ID', local_dir='$dest'))" \
+      || { ui err "download failed (install huggingface_hub or set AGA_SRC)"; return 1; }
   fi
-fi
-[ -f "$SRC/config.json" ] || die "no config.json in '$SRC'"
-MODEL="$SRC"
-ui ok "found native checkpoint (BF16, no conversion needed): $MODEL"
+  SRC="$dest"; export AGA_SRC="$SRC"; ui ok "downloaded: $SRC"
+}
 
-# Offer hardware-driven quantization: only the experts are quantized (they are
-# what streams). --dtype auto picks the highest precision that fits your RAM
-# (int8 -> int4 -> int2). Each width is a separate one-time checkpoint.
-I8DIR="$ROOT/models/inkling-int8"
-I4DIR="$ROOT/models/inkling-int4"
-I2DIR="$ROOT/models/inkling-int2"
-if [ -f "$I4DIR/quant.json" ]; then
-  MODEL="$I4DIR"; ui ok "using existing int4 model: $MODEL"
-elif [ -f "$I2DIR/quant.json" ]; then
-  MODEL="$I2DIR"; ui ok "using existing int2 model: $MODEL"
-elif [ "$RAM_GB" -lt 1100 ]; then
-  ui panel "Throughput" "Your ${RAM_GB} GB RAM is smaller than Inkling (~1.9 TB bf16). Quantizing the experts makes them fit better and stream less. 'auto' picks the highest precision that fits your RAM (int8/int4/int2)."
-  if [ "$(ask 'Quantize experts now (auto width)? (y/n)' y)" = "y" ]; then
-    "$PY" tools/quantize.py --src "$MODEL" --out "$I4DIR" --dtype auto
-    # auto may have written int8/int2 instead; use whatever now has a quant.json
-    for d in "$I4DIR" "$I8DIR" "$I2DIR"; do [ -f "$d/quant.json" ] && MODEL="$d"; done
-    ui ok "serving quantized model: $MODEL"
+menu_chat() {
+  ui menu "Chat — talk to Inkling" \
+    "1|balanced|int4 (prefers FSE) — the default" \
+    "2|fullspeed|int2/mixed — fastest, fits RAM" \
+    "3|fullquality|bf16 — max precision, slowest" \
+    "b|back|"
+  local c; c="$(ask 'profile' 1)"
+  case "$c" in 1) run_aga chat balanced ;; 2) run_aga chat fullspeed ;; 3) run_aga chat fullquality ;; *) : ;; esac
+}
+menu_serve() {
+  local p; p="$(ask 'profile (balanced/fullspeed/fullquality)' "$REC")"
+  local port; port="$(ask 'port' "$PORT")"
+  ui note "\$ agamemnon serve $p --port $port     (Ctrl-C to stop)"
+  "$AGA" serve "$p" --port "$port"
+}
+menu_build() {
+  ui menu "Build a quantized checkpoint (one-time each)" \
+    "1|int4|~4x smaller, fast integer kernel — balanced default" \
+    "2|int8|~2x smaller, best quality" \
+    "3|int2|~8x smaller, fits tight RAM, lower quality" \
+    "4|vq2|vector-quant 2-bit — better than int2, slow to build" \
+    "5|auto|pick the widest width that fits your RAM" \
+    "b|back|"
+  local c; c="$(ask 'which' 1)"
+  case "$c" in
+    1) run_aga build int4 ;; 2) run_aga build int8 ;; 3) run_aga build int2 ;;
+    4) run_aga build vq2 ;; 5) run_aga build auto ;; *) return ;;
+  esac
+  ui ok "done — 'agamemnon models' lists it; 'agamemnon chat' will pick it up"
+}
+menu_fse() {
+  ui menu "Add FSE — lossless rANS, ~27% less disk I/O, bit-identical" \
+    "1|int4-fse|recommended (balanced uses it automatically)" \
+    "2|int8-fse|" \
+    "3|int2-fse|" \
+    "b|back|"
+  local c; c="$(ask 'which' 1)"
+  case "$c" in 1) run_aga build int4-fse ;; 2) run_aga build int8-fse ;; 3) run_aga build int2-fse ;; *) return ;; esac
+}
+menu_advanced() {
+  ui panel "Mixed precision + imatrix" \
+"Hot experts (by measured usage) stay int4, the cold tail drops to int2, and the\nint2 codebook is fit activation-aware (imatrix). ~int4 quality at ~int2 size —\nthe best lever for the fullspeed profile. Calibration runs automatically."
+  [ "$(ask 'Build the mixed checkpoint now? (y/n)' y)" = "y" ] && run_aga build mixed
+}
+show_commands() {
+  ui panel "Every command (all agamemnon-driven)" \
+"# talk to it / serve it\nagamemnon chat balanced            # fullspeed | fullquality\nagamemnon serve balanced --port $PORT\n\n# build checkpoints (one-time each)\nagamemnon build int4               # int8 | int2 | vq2 | auto\nagamemnon build int4-fse           # lossless -27% disk I/O\nagamemnon build mixed              # hot int4 / cold int2, activation-aware\n\n# inspect / manage\nagamemnon models                   # list checkpoints (size + kind)\nagamemnon install                  # put agamemnon on PATH\nagamemnon --help"
+}
+
+# ==========================================================================
+#  PART 2 — non-interactive fast path
+# ==========================================================================
+if [ "$YES" = "1" ]; then
+  HAVE_QUANT=0; ls -d "$ROOT"/models/inkling*/quant.json >/dev/null 2>&1 && HAVE_QUANT=1
+  if [ -n "$SRC" ] && [ "$HAVE_QUANT" = "0" ] && [ "$RAM_GB" -lt 1100 ]; then
+    ui step "auto" "Quantizing experts (auto width)"
+    run_aga build auto >/dev/null || true
   fi
+  MODEL=""
+  for m in "$ROOT/models/inkling-int4-fse" "$ROOT/models/inkling-int4" \
+           "$ROOT/models/inkling-int2" "$ROOT/models/inkling-int8" "$SRC"; do
+    [ -n "$m" ] && [ -f "$m/config.json" ] && { MODEL="$m"; break; }
+  done
+  [ -n "$MODEL" ] || MODEL="${SRC:-models/inkling}"
+  ui done "$MODEL" "$PORT" "${SRC:-$MODEL}"
+  exit 0
 fi
 
-# Show the explicit per-width commands so users can build any tier on demand
-# (e.g. an int2 checkpoint for the fullspeed profile, int8 for max quality).
-ui panel "Quantize to any width (one-time each)" \
-"# int8  (~2x smaller, best quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int8 --dtype int8\n# int4  (~4x smaller, balanced; served via the fast integer int8xint4 kernel)\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype int4\n# int2  (~8x smaller, fits RAM/fastest, lower quality)\n$PY tools/quantize.py --src $SRC --out models/inkling-int2 --dtype int2\n# vq2  (experimental: vector-quantized 2-bit, higher quality than int2, slow to build)\n$PY tools/quantize.py --src $SRC --out models/inkling-vq2 --dtype vq2\n# or let it choose from your RAM:\n$PY tools/quantize.py --src $SRC --out models/inkling-int4 --dtype auto\n\n# runtime speedups are automatic: background pread prefetch (AGA_PREFETCH_THREADS),\n# integer int8xint4 dot (AGA_NO_I8ACT/AGA_NO_SIMD to A/B), expert-major batched\n# prefill (AGA_PREFILL_CHUNK, int4). 'agamemnon chat fullspeed' auto-quantizes int2 if missing."
+# ==========================================================================
+#  PART 3 — interactive action menu (loop until quit)
+# ==========================================================================
+while true; do
+  # Build the menu, nudging first-timers toward the right first step.
+  if have_servable; then
+    ui menu "What now?  (recommended profile: $REC)" \
+      "1|Chat now|talk to Inkling in the terminal" \
+      "2|Start the server|OpenAI-compatible HTTP API" \
+      "3|Build a checkpoint|int4 / int8 / int2 / vq2 / auto" \
+      "4|Add FSE compression|lossless, ~27% less disk I/O" \
+      "5|Mixed + imatrix|best quality-at-speed (advanced)" \
+      "6|List checkpoints|what's built, size + kind" \
+      "7|Show all commands|the agamemnon CLI cheat-sheet" \
+      "q|Quit|"
+    c="$(ask 'choose' 1)"
+  else
+    ui warn "no model yet — get one first (option 1), or set AGA_SRC to a local checkpoint"
+    ui menu "First, get the model" \
+      "1|Download Inkling|~2 TB BF16 from HuggingFace" \
+      "7|Show all commands|the agamemnon CLI cheat-sheet" \
+      "q|Quit|"
+    c="$(ask 'choose' 1)"
+    case "$c" in 1) download_model || true; continue ;; 7) show_commands; continue ;; q|Q) break ;; *) continue ;; esac
+  fi
+  case "$c" in
+    1) menu_chat ;;
+    2) menu_serve ;;
+    3) menu_build ;;
+    4) menu_fse ;;
+    5) menu_advanced ;;
+    6) run_aga models 2>&1 | while read -r l; do ui note "$l"; done ;;
+    7) show_commands ;;
+    q|Q|"") break ;;
+    *) ui warn "pick a number from the menu" ;;
+  esac
+done
 
-ui panel "FSE compression (lossless -27% disk I/O on int4, bit-identical)" \
-"# rANS-compress the routed experts of an int4 checkpoint (one-time, streaming):\n./build/aga-fse-pack models/inkling-int4 models/inkling-int4-fse\n# then 'agamemnon chat balanced' uses models/inkling-int4-fse automatically —\n# same int4 quality, ~27% fewer bytes read from disk per expert."
-
-ui panel "MIXED precision + imatrix (best quality-at-speed for fullspeed)" \
-"# 1) calibrate on representative prompts: expert usage AND activation importance\n./build/aga-run --model $MODEL --prompt \"a few representative sentences...\" --max-tokens 64 --freq-out expert_freq.json --imatrix-out imatrix.json\n# 2) hot(int4)/cold(int2) split by usage + activation-aware (imatrix) int2 fit\n$PY tools/quantize.py --src $SRC --out models/inkling-mixed --mixed --freq expert_freq.json --imatrix imatrix.json --hi-frac 0.15\n# 3) 'agamemnon chat fullspeed' automatically prefers models/inkling-mixed\n# (background pread-prefetch overlaps expert I/O with compute automatically)"
-
-# ---------------------------------------------------------------------------
-ui step "6/6" "Ready"
-# ---------------------------------------------------------------------------
-# $MODEL = fast (quantized if present, else bf16); $SRC = bf16 for fullquality.
-ui done "$MODEL" "$PORT" "$SRC"
+ui ok "bye — re-run ./setup.sh anytime, or use 'agamemnon …' directly"

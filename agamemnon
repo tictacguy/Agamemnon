@@ -52,6 +52,118 @@ quantize_to() {  # $1=out  $2=dtype  $3=bf16src
   "$(PYBIN)" "$ROOT/tools/quantize.py" --src "$src" --out "$out" --dtype "$dt" >&2 || die "quantization failed"
 }
 
+# Default checkpoint dir for a base dtype.
+model_dir_for() {  # $1 = int8|int4|int2|vq2|auto
+  case "$1" in
+    int8) echo "$ROOT/models/inkling-int8" ;;
+    int4|auto) echo "$ROOT/models/inkling-int4" ;;  # auto writes here (may become int8/int2)
+    int2) echo "$ROOT/models/inkling-int2" ;;
+    vq2)  echo "$ROOT/models/inkling-vq2" ;;
+    *)    echo "" ;;
+  esac
+}
+
+# Any already-servable checkpoint (used to calibrate a mixed build).
+resolve_any_model() {
+  local bf16; bf16="$(find_bf16)"
+  for m in "$ROOT/models/inkling-int4-fse" "$ROOT/models/inkling-int4" \
+           "$ROOT/models/inkling-int2" "$ROOT/models/inkling-int8" "$bf16"; do
+    [ -n "$m" ] && [ -f "$m/config.json" ] && { echo "$m"; return; }
+  done
+}
+
+# `agamemnon build TARGET` — one command for every checkpoint kind. Progress on
+# stderr; the built model dir is echoed on stdout (so scripts can capture it).
+#   int8 int4 int2 vq2 auto        quantize the experts to that width
+#   int4-fse int8-fse int2-fse     the above, then lossless rANS pack (-27% I/O)
+#   mixed                          hot(int4)/cold(int2) split, activation-aware
+do_build() {
+  ensure_built
+  local target="${1:-}"; shift || true
+  [ -n "$target" ] || die "usage: agamemnon build <int8|int4|int2|vq2|auto|int4-fse|int8-fse|int2-fse|mixed> [--src DIR] [--prompt TXT]"
+  local src="${AGA_SRC:-}" calib=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --src)    src="$2"; shift 2 ;;
+      --prompt) calib="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "$src" ] || src="$(find_bf16)"
+
+  case "$target" in
+    *-fse)
+      local base="${target%-fse}" basedir out
+      basedir="$(model_dir_for "$base")"
+      [ -n "$basedir" ] || die "unknown FSE base '$base' (want int4-fse | int8-fse | int2-fse)"
+      if [ ! -f "$basedir/quant.json" ]; then
+        echo "agamemnon: no $base checkpoint yet — building it first." >&2
+        quantize_to "$basedir" "$base" "$src"
+      fi
+      out="$basedir-fse"
+      echo "agamemnon: FSE-packing $basedir -> $out (lossless, ~27% less disk I/O)..." >&2
+      "$ROOT/build/aga-fse-pack" "$basedir" "$out" >&2 || die "fse pack failed"
+      echo "agamemnon: ✓ built $out" >&2
+      echo "$out"
+      ;;
+    mixed)
+      [ -n "$src" ] && [ -f "$src/config.json" ] || die "need a bf16 checkpoint for mixed (set AGA_SRC or run ./setup.sh)"
+      local base out; base="$(resolve_any_model)"
+      [ -n "$base" ] || die "mixed needs an existing checkpoint to calibrate on — build int4 first"
+      [ -n "$calib" ] || calib="The quick brown fox jumps over the lazy dog. Explain entropy in one paragraph. Write a Python function that returns the nth Fibonacci number. Traduci in italiano: knowledge is power."
+      echo "agamemnon: calibrating expert usage + activation importance on '$base'..." >&2
+      "$RUN" --model "$base" --prompt "$calib" --max-tokens 64 \
+        --freq-out "$ROOT/expert_freq.json" --imatrix-out "$ROOT/imatrix.json" >&2 2>&1 || \
+        echo "agamemnon: calibration run had warnings, continuing with what was collected." >&2
+      out="$ROOT/models/inkling-mixed"
+      echo "agamemnon: building mixed hot(int4)/cold(int2) checkpoint -> $out..." >&2
+      "$(PYBIN)" "$ROOT/tools/quantize.py" --src "$src" --out "$out" --mixed \
+        --freq "$ROOT/expert_freq.json" --imatrix "$ROOT/imatrix.json" --hi-frac "${AGA_HI_FRAC:-0.15}" >&2 \
+        || die "mixed quantization failed"
+      echo "agamemnon: ✓ built $out" >&2
+      echo "$out"
+      ;;
+    int8|int4|int2|vq2|auto)
+      local out; out="$(model_dir_for "$target")"
+      quantize_to "$out" "$target" "$src"
+      # auto may have written a different width — report whichever now exists.
+      if [ "$target" = "auto" ]; then
+        for d in "$ROOT/models/inkling-int8" "$out" "$ROOT/models/inkling-int2"; do
+          [ -f "$d/quant.json" ] && out="$d"
+        done
+      fi
+      echo "agamemnon: ✓ built $out" >&2
+      echo "$out"
+      ;;
+    *) die "unknown build target '$target' (try: int4 | int4-fse | int2 | mixed | auto)" ;;
+  esac
+}
+
+# `agamemnon models` — list the checkpoints agamemnon can serve, with size + kind.
+do_models() {
+  local bf16; bf16="$(find_bf16)"
+  echo "checkpoints under $ROOT/models:" >&2
+  local found=0 d
+  for d in "$ROOT"/models/inkling*; do
+    [ -d "$d" ] && [ -f "$d/config.json" ] || continue
+    found=1
+    local sz kind=bf16
+    sz="$(du -sh "$d" 2>/dev/null | awk '{print $1}')"
+    if [ -f "$d/quant.json" ]; then
+      kind="$(grep -o '"expert_qtype"[^,}]*' "$d/quant.json" 2>/dev/null | head -1 | sed 's/.*"\([a-z0-9]*\)"$/\1/')"
+      [ -n "$kind" ] || kind="mixed"
+      grep -q '"fse"' "$d/quant.json" 2>/dev/null && kind="$kind+fse"
+    fi
+    printf '  %-28s %8s   %s\n' "$(basename "$d")" "${sz:-?}" "$kind" >&2
+  done
+  [ "$found" = 1 ] || echo "  (no local checkpoints yet — 'agamemnon build int4')" >&2
+  if [ -n "$bf16" ] && [ -f "$bf16/config.json" ]; then
+    echo "bf16 source: $bf16" >&2
+  else
+    echo "bf16 source: not found (set AGA_SRC=DIR, or 'agamemnon setup' to download)" >&2
+  fi
+}
+
 # Resolve a model dir for a profile if the user didn't pass --model. Each profile
 # has a preferred quantization; if that checkpoint is missing we offer to build it
 # from the bf16 source (auto-yes with AGA_YES=1), else fall back to what exists.
@@ -140,6 +252,12 @@ case "$cmd" in
     echo "agamemnon: serve profile=$PROFILE  model=$MODEL" >&2
     exec "$SERVE" --model "$MODEL" --profile "$PROFILE" ${REST[@]+"${REST[@]}"}
     ;;
+  build)
+    do_build "$@"
+    ;;
+  models|ls)
+    do_models
+    ;;
   setup)
     exec "$ROOT/setup.sh" "$@"
     ;;
@@ -153,12 +271,21 @@ agamemnon — run Inkling locally
   agamemnon chat  [PROFILE] [--model DIR]     interactive chat REPL: streams the
                   reply, shows prefill/decode timing and tokens/sec each turn.
   agamemnon serve [PROFILE] [--model DIR] [--port N]   OpenAI-compatible server.
-  agamemnon setup     one-command wizard (build, get model, quantize).
-  agamemnon install   symlink 'agamemnon' onto your PATH.
+  agamemnon build TARGET      build a checkpoint (see targets below).
+  agamemnon models            list local checkpoints (size + kind).
+  agamemnon setup             interactive wizard (build, get model, quantize).
+  agamemnon install           symlink 'agamemnon' onto your PATH.
 
-PROFILE is a positional word: fullspeed (int2, fits RAM, fastest) |
-        balanced (int4, default) | fullquality (bf16, max precision).
+PROFILE (positional): fullspeed (int2/mixed, fits RAM, fastest) |
+        balanced (int4, prefers FSE, default) | fullquality (bf16, max precision).
         e.g.  agamemnon chat fullspeed
+
+BUILD TARGET:
+        int8 | int4 | int2 | vq2 | auto     quantize the experts to that width
+        int4-fse | int8-fse | int2-fse      the above + lossless rANS (-27% I/O)
+        mixed                               hot int4 / cold int2, activation-aware
+        e.g.  agamemnon build int4-fse
+
 The checkpoint is auto-resolved from the profile; a missing quantized tier is
 built on demand from the bf16 source.
 EOF
