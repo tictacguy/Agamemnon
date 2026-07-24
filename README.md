@@ -1,4 +1,4 @@
-![agamemnon](assets/agamemnon.jpg)
+![agamemnon](assets/agamemnon.png)
 
 # agamemnon
 

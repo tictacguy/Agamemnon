@@ -347,6 +347,11 @@ case "$cmd" in
     echo "agamemnon: evaluate profile=$PROFILE  model=$MODEL" >&2
     exec "$RUN" --model "$MODEL" --profile "$PROFILE" --evaluate ${REST[@]+"${REST[@]}"}
     ;;
+  doctor|diagnose)
+    ensure_built; parse_common "$@"
+    echo "agamemnon: doctor  model=$MODEL  (bounded diagnostic; ~a minute or two)" >&2
+    exec "$RUN" --model "$MODEL" --profile "$PROFILE" --doctor --verbose ${REST[@]+"${REST[@]}"}
+    ;;
   autotune|tune)
     ensure_built; parse_common "$@"
     TGT=""; SIZE=""; DETACH=0
@@ -446,6 +451,7 @@ agamemnon — run Inkling locally
   agamemnon build TARGET      build a checkpoint (see targets below).
   agamemnon models            list local checkpoints (size + kind).
   agamemnon rm NAME           delete a checkpoint (e.g. int4-fse; frees disk).
+  agamemnon doctor [NAME]     diagnose speed on this box (disk BW + timed run + verdict).
   agamemnon setup             interactive wizard (build, get model, quantize).
   agamemnon install           symlink 'agamemnon' onto your PATH.
 

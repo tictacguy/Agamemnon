@@ -18,7 +18,7 @@ static std::string human(size_t bytes) {
 }
 
 ResourcePlan plan_resources(const ModelConfig& cfg, const DeviceTopology& topo,
-                            size_t model_disk_bytes) {
+                            size_t model_disk_bytes, DType expert_dtype) {
   ResourcePlan p;
   p.host_ram = topo.host_ram;
   p.total_vram = topo.total_vram();
@@ -27,7 +27,10 @@ ResourcePlan plan_resources(const ModelConfig& cfg, const DeviceTopology& topo,
   p.model_disk_bytes = model_disk_bytes;
 
   const int64_t inter = cfg.moe_intermediate, hidden = cfg.hidden_size;
-  p.expert_bytes = dtype_storage_bytes(cfg.weight_dtype, (size_t)3 * inter * hidden);
+  // Use the ACTUAL expert precision (int4/int2/…) so GB/token reflects what's
+  // really streamed, not the bf16 size (that was a 4× overestimate on int4).
+  const DType edt = expert_dtype == DType::Unknown ? cfg.weight_dtype : expert_dtype;
+  p.expert_bytes = dtype_storage_bytes(edt, (size_t)3 * inter * hidden);
   p.moe_layers = cfg.n_layers - cfg.first_k_dense;
   p.active_experts_per_tok = cfg.n_active_experts + cfg.n_shared_experts;
   p.active_bytes_per_tok = (size_t)p.active_experts_per_tok * p.moe_layers * p.expert_bytes;
@@ -42,8 +45,9 @@ ResourcePlan plan_resources(const ModelConfig& cfg, const DeviceTopology& topo,
   p.io_bound = p.total_expert_bytes > p.host_ram;
 
   // int4 shrinks each expert ~4x (bf16 -> 4-bit): more of the set fits in the
-  // page cache and every fault reads ~4x less. Worth it when I/O-bound on bf16.
-  const bool is_highbits = dtype_bits(cfg.weight_dtype) >= 16;
+  // page cache and every fault reads ~4x less. Only recommend it when the experts
+  // are STILL high-bit — never suggest "quantize to int4" on an int4/int2 checkpoint.
+  const bool is_highbits = dtype_bits(edt) >= 16;
   p.recommend_int4 = p.io_bound && is_highbits;
   const size_t int4_expert_bytes = dtype_storage_bytes(DType::I4, (size_t)3 * inter * hidden);
   p.int4_experts_in_ram = int4_expert_bytes ? (double)budget / int4_expert_bytes : 0;

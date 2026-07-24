@@ -12,7 +12,10 @@
 #include <thread>
 #include <vector>
 #include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 
 #include "aga/engine.hpp"
 #include "aga/generate.hpp"
@@ -159,15 +162,19 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
     return id == tok.eos_id() || (cfg.eos_token_id >= 0 && id == (int)cfg.eos_token_id);
   };
   // Feed a token sequence into the KV cache; logits only for the final token.
+  // With a live heartbeat (elapsed time) so a slow I/O-bound prefill never looks
+  // hung — the number ticking up is proof it's progressing.
   auto feed = [&](const std::vector<int>& ids, bool want_logits, bool show_prefill) {
+    auto f0 = clock::now();
     for (size_t i = 0; i < ids.size(); ++i) {
       bool last = (i + 1 == ids.size());
       engine.forward(ids[i], (last && want_logits) ? logits.data() : nullptr);
       history.push_back(ids[i]);
-      if (show_prefill && tty && ids.size() > 4)
-        std::fprintf(stderr, "\r\033[K  [prefill %zu/%zu]", i + 1, ids.size()), std::fflush(stderr);
+      if (show_prefill && tty)
+        std::fprintf(stderr, "\r\033[K  prefill %zu/%zu  (%.1fs)", i + 1, ids.size(),
+                     std::chrono::duration<double>(clock::now() - f0).count()), std::fflush(stderr);
     }
-    if (show_prefill && tty && ids.size() > 4) std::fprintf(stderr, "\r\033[K");
+    if (show_prefill && tty) std::fprintf(stderr, "\r\033[K");
   };
 
   std::fprintf(stderr,
@@ -201,8 +208,8 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
 
     // Prefill only the new tokens (prior turns stay in the KV cache).
     auto tp0 = clock::now();
-    Spinner think("Inkling is thinking…", quiet && tty);  // spins through prefill
-    feed(ids, /*want_logits=*/true, /*show_prefill=*/false);
+    Spinner think("Inkling is thinking…", quiet && tty);  // spins through prefill (quiet)
+    feed(ids, /*want_logits=*/true, /*show_prefill=*/!(quiet && tty));  // heartbeat (verbose)
     double prefill_s = std::chrono::duration<double>(clock::now() - tp0).count();
     // Protect the hot working set built up so far from eviction by cold streaming.
     engine.pin_hot_experts(engine.expert_stats().capacity * 6 / 10);
@@ -525,6 +532,111 @@ static int autotune(InferenceEngine& engine, const Tokenizer& tok,
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// doctor — a bounded, instrumented micro-run to diagnose "why is it slow / is it
+// even progressing?" on a specific box. Prints: cold disk bandwidth, then a
+// timed prefill + decode (per-token, GB streamed, cache hit%), then a verdict.
+// Everything is capped so it always finishes — paste the output to get help.
+// ---------------------------------------------------------------------------
+static int doctor(InferenceEngine& engine, const Tokenizer& tok, const std::string& model_dir) {
+  using clock = std::chrono::steady_clock;
+  auto dur = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+  const ModelConfig& cfg = engine.config();
+
+  std::printf("\n┌─ agamemnon doctor ──────────────────────────────────────────\n");
+  std::printf("│ model    %s\n", model_dir.c_str());
+  auto st0 = engine.expert_stats();
+  std::printf("│ experts  %zu resident / %zu cache capacity  (%.0f%%)\n",
+              st0.resident, st0.capacity, st0.capacity ? 100.0 * st0.resident / st0.capacity : 0.0);
+
+  // 1) Cold sequential disk read: biggest shard, drop from cache, pread ≤1 GB.
+  std::string big; size_t bigsz = 0;
+  if (DIR* d = opendir(model_dir.c_str())) {
+    struct dirent* e;
+    while ((e = readdir(d))) {
+      std::string n = e->d_name;
+      if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") {
+        struct stat s{};
+        if (stat((model_dir + "/" + n).c_str(), &s) == 0 && (size_t)s.st_size > bigsz) { bigsz = s.st_size; big = model_dir + "/" + n; }
+      }
+    }
+    closedir(d);
+  }
+  double mbps = 0;
+  if (!big.empty()) {
+    std::fprintf(stderr, "  measuring cold disk read…\r");
+    int fd = ::open(big.c_str(), O_RDONLY);
+    if (fd >= 0) {
+      const size_t cap = std::min<size_t>(bigsz, 1ull << 30);  // up to 1 GB
+#ifdef POSIX_FADV_DONTNEED
+      posix_fadvise(fd, 0, cap, POSIX_FADV_DONTNEED);  // force it off the page cache
+#endif
+      std::vector<char> buf(4u << 20);
+      auto t = clock::now(); size_t got = 0; ssize_t r;
+      while (got < cap && (r = pread(fd, buf.data(), std::min(buf.size(), cap - got), got)) > 0) got += r;
+      double s = dur(t);
+      mbps = s > 0 ? (got / 1e6) / s : 0.0;
+      ::close(fd);
+    }
+    std::fprintf(stderr, "\r\033[K");
+  }
+  std::printf("│ disk     %.0f MB/s cold read  (%.1f GB shard sampled)\n", mbps, bigsz / 1e9);
+  std::printf("├──────────────────────────────────────────────────────────────\n");
+
+  // 2) Timed prefill + decode (bounded), with live per-token heartbeat.
+  std::vector<int> ids = tok.encode("The quick brown fox jumps over the lazy dog and keeps running.", true);
+  if ((int)ids.size() > 8) ids.resize(8);
+  engine.reset((int64_t)ids.size() + 8);
+  std::vector<float> logits(cfg.vocab_size);
+  auto p0 = clock::now();
+  for (size_t i = 0; i < ids.size(); ++i) {
+    engine.forward(ids[i], (i + 1 == ids.size()) ? logits.data() : nullptr);
+    std::fprintf(stderr, "  prefill %zu/%zu  (%.1fs)\r", i + 1, ids.size(), dur(p0)); std::fflush(stderr);
+  }
+  const double prefill_s = dur(p0);
+  std::fprintf(stderr, "\r\033[K");
+  std::printf("│ prefill  %zu tokens in %.1fs  (%.2f tok/s)\n", ids.size(), prefill_s,
+              prefill_s > 0 ? ids.size() / prefill_s : 0.0);
+
+  auto argmax = [&]() { int b = 0; for (int v = 1; v < cfg.vocab_size; ++v) if (logits[v] > logits[b]) b = v; return b; };
+  auto sd = engine.expert_stats();
+  const int DEC = 5;
+  auto d0 = clock::now();
+  for (int i = 0; i < DEC && engine.position() < engine.max_context() - 1; ++i) {
+    int nx = argmax();
+    auto tt = clock::now();
+    engine.forward(nx, logits.data());
+    std::fprintf(stderr, "  decode %d/%d  (%.1fs/tok)\r", i + 1, DEC, dur(tt)); std::fflush(stderr);
+  }
+  const double dec_s = dur(d0);
+  std::fprintf(stderr, "\r\033[K");
+  auto sd1 = engine.expert_stats();
+  const uint64_t acq = sd1.acquires - sd.acquires, hit = sd1.hits - sd.hits;
+  const double gb = (double)(sd1.bytes_streamed - sd.bytes_streamed) / 1e9;
+  const double toks = dec_s > 0 ? DEC / dec_s : 0.0;
+  const double hitpct = acq ? 100.0 * hit / acq : 100.0;
+  const double eff_bw = dec_s > 0 ? gb * 1e3 / dec_s : 0.0;  // MB/s effective during decode
+  std::printf("│ decode   %.2f tok/s  ·  %.0f%% cache hit  ·  %.2f GB streamed (%.2f GB/tok)\n",
+              toks, hitpct, gb, DEC ? gb / DEC : 0.0);
+  std::printf("│ eff. I/O %.0f MB/s during decode\n", eff_bw);
+  std::printf("├──────────────────────────────────────────────────────────────\n");
+
+  const bool io_bound = hitpct < 80.0 || (DEC && gb / DEC > 1.0);
+  if (io_bound) {
+    std::printf("│ VERDICT  I/O-bound — decode streams cold experts from disk.\n");
+    std::printf("│          %.2f GB/token at %.0f MB/s ⇒ ~%.2f tok/s is the disk ceiling here.\n",
+                DEC ? gb / DEC : 0.0, mbps > 0 ? mbps : eff_bw,
+                (DEC && gb > 0) ? (mbps > 0 ? mbps : eff_bw) / (gb / DEC * 1e3) : toks);
+    std::printf("│          Fix = stream FEWER bytes: build int2 / mixed (fit RAM) or int4-fse,\n");
+    std::printf("│          and/or AGA_TOPK to run fewer experts. It is NOT hung — just slow.\n");
+  } else {
+    std::printf("│ VERDICT  compute-bound — the working set fits; this is about as fast as it gets.\n");
+  }
+  std::printf("└──────────────────────────────────────────────────────────────\n");
+  std::fflush(stdout);
+  return 0;
+}
+
 static void usage() {
   std::fprintf(stderr,
       "Usage: aga-run --model DIR (--prompt TEXT | --chat) [options]\n"
@@ -535,6 +647,7 @@ static void usage() {
       "  --quiet / -q       hide the INFO logs; show a spinner until the first token\n"
       "  --verbose / -v     keep the INFO startup + resource-plan logs\n"
       "  --evaluate         run the benchmark suite (perplexity + throughput scorecard)\n"
+      "  --doctor           diagnose speed on this box (disk BW + timed prefill/decode)\n"
       "  --autotune         size experts/token for --target tok/s (writes --tune-out)\n"
       "  --target F         autotune throughput target in tok/s (default 5)\n"
       "  --size F           autotune to ~F billion active params (instant, no measure)\n"
@@ -560,7 +673,7 @@ int main(int argc, char** argv) {
   std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out, tune_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
-  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false, do_tune = false;
+  bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false, do_tune = false, do_doctor = false;
   double tune_target = 5.0, tune_size = 0.0;
   int quiet_flag = -1;  // -1 = auto (quiet on a TTY), 0 = verbose, 1 = quiet
 
@@ -575,6 +688,7 @@ int main(int argc, char** argv) {
     else if (a == "--verbose" || a == "-v") quiet_flag = 0;  // keep the INFO logs
     else if (a == "--evaluate") do_eval = true;
     else if (a == "--autotune") do_tune = true;
+    else if (a == "--doctor") do_doctor = true;
     else if (a == "--target") tune_target = std::atof(arg(argc, argv, i));
     else if (a == "--size") tune_size = std::atof(arg(argc, argv, i));  // target ~B active
     else if (a == "--tune-out") tune_out = arg(argc, argv, i);
@@ -598,7 +712,7 @@ int main(int argc, char** argv) {
   if (self_check) return run_self_check(model_dir);
   if (!profile.empty()) apply_profile(profile, device);
   else profile = "balanced";
-  if (!chat && !do_eval && !do_tune && prompt.empty() && token_ids.empty()) { usage(); return 2; }
+  if (!chat && !do_eval && !do_tune && !do_doctor && prompt.empty() && token_ids.empty()) { usage(); return 2; }
   if (chat && !max_tokens_set) opts.max_tokens = 512;  // longer replies by default in chat
   if (do_eval && !max_tokens_set) opts.max_tokens = 64;  // modest decode run for the benchmark
 
@@ -614,6 +728,7 @@ int main(int argc, char** argv) {
     { Spinner sp("loading Inkling…", quiet && tty_err);
       engine = InferenceEngine::load(model_dir, device);
       tok = Tokenizer::load(model_dir, engine->config()); }
+    if (do_doctor) return doctor(*engine, *tok, model_dir);
     if (do_tune) return autotune(*engine, *tok, tune_target, tune_size, tune_out);
     if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);
     if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy

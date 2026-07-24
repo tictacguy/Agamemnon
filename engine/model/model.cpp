@@ -308,7 +308,8 @@ std::unique_ptr<Model> Model::load(const std::string& model_dir) {
 
   // Adapt to the host and tell the user the plan (cache sizing, I/O vs compute,
   // whether int4 would help).
-  ResourcePlan plan = plan_resources(cfg, detect_topology(), m->st_.total_bytes());
+  ResourcePlan plan = plan_resources(cfg, detect_topology(), m->st_.total_bytes(),
+                                     m->st_.expert_quant_dtype());
   for (const std::string& line : plan.report()) AGA_INFO("%s", line.c_str());
   return m;
 }

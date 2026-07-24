@@ -36,7 +36,10 @@ struct ResourcePlan {
   std::vector<std::string> report() const;  // human-readable lines
 };
 
+// `expert_dtype` is the ACTUAL on-disk expert precision (int4/int2/…); pass
+// DType::Unknown to fall back to the model's native weight dtype. Getting this
+// right is what makes "GB/token" reflect the quantized size, not bf16.
 ResourcePlan plan_resources(const ModelConfig& cfg, const DeviceTopology& topo,
-                            size_t model_disk_bytes);
+                            size_t model_disk_bytes, DType expert_dtype = DType::Unknown);
 
 }  // namespace aga
