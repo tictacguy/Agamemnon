@@ -239,32 +239,20 @@ ExpertHandle ExpertManager::slice_tier(int64_t layer, const char* suffix, int64_
 const ExpertManager::Decoded* ExpertManager::decode_expert(
     const std::string& n13, const std::string& n2, int64_t idx,
     int64_t w13_bytes, int64_t w2_bytes, bool may_evict) const {
-  std::lock_guard<std::mutex> lk(dslab_mu_);
   const std::string key = n13 + "#" + std::to_string(idx);
-  auto it = dslab_.find(key);
-  if (it != dslab_.end()) { it->second.used = ++dclock_; ++it->second.freq; return &it->second; }
-  // Evict when over capacity, frequency-aware (LFU primary, LRU tiebreak) to
-  // match the resident tier — a hot decoded expert isn't dropped for a
-  // recently-touched cold one. CRITICAL: never evict an entry touched within the
-  // last `guard` decodes — the compute path holds decoded pointers (in `g_w`)
-  // across a whole token's FFN, so a same-token decode must not free an entry
-  // still in use. LFU alone would (a fresh entry has freq=1); the recency guard
-  // protects the in-use working set. capacity's floor guarantees older victims
-  // exist. A background prefetch (may_evict=false) bails when full instead.
-  if (dslab_.size() >= capacity_) {
-    if (!may_evict) return nullptr;
-    const uint32_t guard = (uint32_t)(cfg_.n_active_experts + cfg_.n_shared_experts) + 8;
-    auto score = [](const Decoded& d) { return ((uint64_t)d.freq << 32) | d.used; };
-    while (dslab_.size() >= capacity_) {
-      auto victim = dslab_.end();
-      for (auto j = dslab_.begin(); j != dslab_.end(); ++j) {
-        if (j->second.used + guard > dclock_) continue;  // in-use working set: skip
-        if (victim == dslab_.end() || score(j->second) < score(victim->second)) victim = j;
-      }
-      if (victim == dslab_.end()) break;  // all entries are recent — grow briefly
-      dslab_.erase(victim);
-    }
+
+  // 1) Fast path under a SHORT lock: already decoded? (touch LFU/LRU and return.)
+  {
+    std::lock_guard<std::mutex> lk(dslab_mu_);
+    auto it = dslab_.find(key);
+    if (it != dslab_.end()) { it->second.used = ++dclock_; ++it->second.freq; return &it->second; }
+    if (!may_evict && dslab_.size() >= capacity_) return nullptr;  // background: no room
   }
+
+  // 2) rANS-decompress OUTSIDE the lock. This is the expensive part; holding the
+  // mutex across it serialized every decode onto one core (the compute thread and
+  // all prefetch threads), which crushed FSE throughput on a many-core box. The
+  // mmap reads + rANS decode are thread-safe, so let them run in parallel.
   Decoded d;
   auto load = [&](const std::string& base, int64_t nbytes, std::vector<uint8_t>& dst) {
     dst.resize(nbytes);
@@ -278,6 +266,27 @@ const ExpertManager::Decoded* ExpertManager::decode_expert(
   };
   load(n13, w13_bytes, d.w13);
   load(n2, w2_bytes, d.w2);
+
+  // 3) Insert under a SHORT lock. Re-check in case another thread decoded it while
+  // we were working (then discard ours), and evict LFRU with the recency guard so
+  // a same-token decode never frees an entry the compute path still holds in g_w.
+  std::lock_guard<std::mutex> lk(dslab_mu_);
+  auto it = dslab_.find(key);
+  if (it != dslab_.end()) { it->second.used = ++dclock_; ++it->second.freq; return &it->second; }
+  if (dslab_.size() >= capacity_) {
+    if (!may_evict) return nullptr;
+    const uint32_t guard = (uint32_t)(cfg_.n_active_experts + cfg_.n_shared_experts) + 8;
+    auto score = [](const Decoded& s) { return ((uint64_t)s.freq << 32) | s.used; };
+    while (dslab_.size() >= capacity_) {
+      auto victim = dslab_.end();
+      for (auto j = dslab_.begin(); j != dslab_.end(); ++j) {
+        if (j->second.used + guard > dclock_) continue;  // in-use working set: skip
+        if (victim == dslab_.end() || score(j->second) < score(victim->second)) victim = j;
+      }
+      if (victim == dslab_.end()) break;  // all entries are recent — grow briefly
+      dslab_.erase(victim);
+    }
+  }
   d.used = ++dclock_;
   d.freq = 1;
   auto res = dslab_.emplace(key, std::move(d));
