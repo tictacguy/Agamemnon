@@ -191,11 +191,28 @@ do_models() {
   fi
 }
 
+# Warn when serving a plain int2 (2-bit) checkpoint: it's the smallest/fastest but
+# 2-bit is often too lossy for coherent text. Mixed (hot int4 / cold int2) is the
+# quality-preserving alternative at a similar size.
+note_quality() {  # $1 = model dir
+  local m="$1"
+  [ -f "$m/quant.json" ] || return 0
+  if grep -q '"int2"' "$m/quant.json" 2>/dev/null && [ ! -f "$m/hot_map.json" ]; then
+    echo "agamemnon: note — plain int2 (2-bit) is smallest & fastest but LOWEST quality;" >&2
+    echo "  if replies are incoherent that's the 2-bit cliff, not a bug. Better options at" >&2
+    echo "  similar size: 'agamemnon build mixed' (hot int4 / cold int2, activation-aware)," >&2
+    echo "  or 'agamemnon chat int4' for full quality (slower). Compare: 'agamemnon evaluate'." >&2
+  fi
+}
+
 # Resolve a checkpoint NAME (int4, int4-fse, mixed, …), a models/ subdir, or a
 # path to a servable checkpoint dir (has config.json). Echoes the dir, or nothing.
 resolve_ckpt() {  # $1 = name | path
   local n="$1" cand
-  for cand in "$n" "$ROOT/models/$n" "$ROOT/models/inkling-$n"; do
+  # Accept the 'kind' label too (models shows int2+fse; the dir is int2-fse).
+  local n2="${n//+/-}"
+  for cand in "$n" "$ROOT/models/$n" "$ROOT/models/inkling-$n" \
+              "$ROOT/models/$n2" "$ROOT/models/inkling-$n2"; do
     [ -n "$cand" ] && [ -f "$cand/config.json" ] && { echo "$cand"; return 0; }
   done
   return 1
@@ -206,9 +223,11 @@ resolve_ckpt() {  # $1 = name | path
 do_rm() {
   local t="${1:-}"
   [ -n "$t" ] || die "usage: agamemnon rm <checkpoint>   (e.g. int4-fse; see 'agamemnon models')"
+  local t2="${t//+/-}"   # accept the 'kind' label (int2+fse) as well as the name (int2-fse)
   local dir="" cand
   for cand in "$ROOT/models/$t" "$ROOT/models/inkling-$t" \
-              "$ROOT/models/$t.partial" "$ROOT/models/inkling-$t.partial"; do
+              "$ROOT/models/$t2" "$ROOT/models/inkling-$t2" \
+              "$ROOT/models/$t2.partial" "$ROOT/models/inkling-$t2.partial"; do
     [ -d "$cand" ] && { dir="$cand"; break; }
   done
   [ -n "$dir" ] || die "no checkpoint '$t' under $ROOT/models (see 'agamemnon models')"
@@ -335,11 +354,13 @@ case "$cmd" in
   chat)
     ensure_built; parse_common "$@"; apply_autotune_from_rest
     echo "agamemnon: chat  profile=$PROFILE  model=$MODEL${AGA_TOPK:+  active=top-$AGA_TOPK}" >&2
+    note_quality "$MODEL"
     exec "$RUN" --model "$MODEL" --profile "$PROFILE" --chat ${FILTERED_REST[@]+"${FILTERED_REST[@]}"}
     ;;
   serve)
     ensure_built; parse_common "$@"; apply_autotune_from_rest
     echo "agamemnon: serve profile=$PROFILE  model=$MODEL${AGA_TOPK:+  active=top-$AGA_TOPK}" >&2
+    note_quality "$MODEL"
     exec "$SERVE" --model "$MODEL" --profile "$PROFILE" ${FILTERED_REST[@]+"${FILTERED_REST[@]}"}
     ;;
   evaluate|eval|bench|benchmark)

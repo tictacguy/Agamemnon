@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ui.py — terminal UI for the agamemnon setup wizard (rich + rich-pixels).
 
-Renders assets/agamemnon.png as Unicode half-block "pixels" (▀/▄ + ANSI color)
+Renders assets/aga-2.png as Unicode half-block "pixels" (▀/▄ + ANSI color)
 plus styled banners, step headers and status lines. setup.sh shells out to the
 subcommands here; if rich / rich-pixels / Pillow are missing it degrades to plain
 text so the wizard still runs.
@@ -22,7 +22,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGE = os.path.join(ROOT, "assets", "agamemnon.png")
+IMAGE = os.path.join(ROOT, "assets", "aga-2.png")
 
 try:
     from rich.console import Console
