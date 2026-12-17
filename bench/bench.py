@@ -155,10 +155,13 @@ def run_once(args, run_idx):
     t_err = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()))
     t_out.start(); t_err.start()
     target = proc.pid
+    series = []  # (t, read_bytes, rchar): lets prefill and decode I/O be told apart
     while proc.poll() is None:
         io, hwm = _read_proc(target)
         if io:
             last_io = io
+            series.append((round(time.monotonic() - t0, 2), io.get("read_bytes", 0),
+                           io.get("rchar", 0)))
         if hwm:
             peak = max(peak, hwm)
         time.sleep(args.poll)
@@ -173,6 +176,7 @@ def run_once(args, run_idx):
         "rchar_gb": last_io.get("rchar", 0) / 1e9,
         "peak_rss_gb": peak / 1e9,
         "page_cache_before": before, "page_cache_after": after,
+        "io_series": series,
         "score": parse_scorecard(stdout),
         "stdout_tail": stdout[-3000:],
         "stderr_tail": "".join(err_chunks)[-3000:],
