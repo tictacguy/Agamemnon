@@ -30,3 +30,7 @@ venv/
 .idea/
 .vscode/
 compile_commands.json
+
+# Environment files (keep only the example)
+.env*
+!.env.example
