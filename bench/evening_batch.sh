@@ -73,7 +73,7 @@ TIMEOUT=5400 g env $envs "$PY" "$HERE/bench.py" --aga "$AGA" --model "$MODEL" --
 rc=$?; echo "baseline rc=$rc" | tee -a "$OUT/batch.log"; stop_if_tripped $rc
 
 # 4. compute floor (synthetic model in RAM, little disk I/O)
-# Full CPU quota here: this step measures thread scaling up to 72 threads.
-CPU_QUOTA=7200% TIMEOUT=7200 g env PYTHON="$PY" "$HERE/micro_sweep.sh" "$AGA" "$SYN" "$OUT/micro.jsonl" 3
+# Up to 64 threads (micro_sweep.sh), leaving cores free for other services.
+CPU_QUOTA=6400% TIMEOUT=7200 g env PYTHON="$PY" "$HERE/micro_sweep.sh" "$AGA" "$SYN" "$OUT/micro.jsonl" 3
 echo "micro rc=$?" | tee -a "$OUT/batch.log"
 echo "batch end $(date -Is)" | tee -a "$OUT/batch.log"

@@ -24,12 +24,13 @@ PY=${PYTHON:-python3}
 
 run() {  # tag model [bench.py args...]
   local tag=$1 model=$2; shift 2
-  nice -n 10 "$PY" "$HERE/bench.py" --aga "$AGA" --model "$model" --runs "$RUNS" \
+  nice -n 19 "$PY" "$HERE/bench.py" --aga "$AGA" --model "$model" --runs "$RUNS" \
     --max-tokens 32 --tag "$tag" --out "$OUT" "$@"
 }
 
 for q in int4 int2; do
-  for t in 8 16 36 72; do
+  # At most 64 threads: leave cores free for other services on a shared host.
+  for t in 8 16 36 64; do
     run "$q-t$t" "$M/$q" --env AGA_THREADS=$t
     run "$q-t$t-interleave" "$M/$q" --env AGA_THREADS=$t --numactl "--interleave=all"
   done
