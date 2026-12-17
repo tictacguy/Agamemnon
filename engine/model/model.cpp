@@ -486,6 +486,7 @@ void Model::trace_route(int64_t pos, int64_t layer, bool batched, const float* l
   auto& pg = pilot_pred_[layer];
   for (size_t i = 0; i < pg.size(); ++i) std::fprintf(f, "%s%d", i ? "," : "", pg[i]);
   std::fprintf(f, "]}\n");
+  std::fflush(f);  // keep the trace usable if a long run is interrupted
   pg.clear();
 }
 
