@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ui.py — terminal UI for the agamemnon setup wizard (rich + rich-pixels).
 
-Renders assets/aga-2.png as Unicode half-block "pixels" (▀/▄ + ANSI color)
+Renders assets/agamemnon.png as Unicode half-block "pixels" (▀/▄ + ANSI color)
 plus styled banners, step headers and status lines. setup.sh shells out to the
 subcommands here; if rich / rich-pixels / Pillow are missing it degrades to plain
 text so the wizard still runs.

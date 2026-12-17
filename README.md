@@ -1,20 +1,22 @@
-![agamemnon](assets/aga-2.png)
+<p align="center"><img src="assets/agamemnon.png" alt="agamemnon logo" width="180"></p>
 
 # agamemnon
 
-**Run Inkling — ~975B parameters, ~41B active — on a server you can actually afford.**
+Website: **[tictacguy.github.io/Agamemnon](https://tictacguy.github.io/Agamemnon/)**
+
+**Run Inkling (~975B parameters, ~41B active) on a server you can actually afford.**
 
 ---
 
 agamemnon is a purpose-built inference engine for **one** model:
 [**Inkling**](https://huggingface.co/thinkingmachines/Inkling). It does a single
-thing, and does it as well as it can — take a mixture-of-experts model far too
+thing, and does it as well as it can: take a mixture-of-experts model far too
 large to fit in GPU memory and serve it, with an OpenAI-compatible API, on a
 workstation-class box (think one 12 GB GPU and a couple hundred GB of RAM)
 instead of a rack of accelerators.
 
 The reason this is possible at all is that Inkling is *sparse*. Of its ~975
-billion parameters only about **41 billion are active per token** — the router
+billion parameters only about **41 billion are active per token**: the router
 picks 6 of 256 experts per layer and ignores the rest. So the engine is written
 around a simple idea: **you don't need the whole model in fast memory, you need
 the experts that this token actually uses.** Everything here follows from that.
@@ -45,20 +47,20 @@ faulting them in only when the router asks for them. On top of that, agamemnon:
 
 - keeps an explicit LFRU (frequency + recency) working set sized to a
   configurable fraction of your RAM (`AGA_RAM_FRACT`, ~85–95% on a dedicated box);
-- **pins the hot experts** — after each prompt it protects the ~60% most-used
+- **pins the hot experts**: after each prompt it protects the ~60% most-used
   experts so a burst of cold reads can't evict the set the conversation reuses;
-- **prefetches in the background** — a `pread` thread pool warms the experts a
+- **prefetches in the background**: a `pread` thread pool warms the experts a
   step is likely to need (the previous token's per-layer picks) into the page
   cache, giving the disk real queue depth and overlapping I/O with compute instead
   of stalling the math threads on synchronous page faults;
-- **overlaps shared and routed experts** — the moment the router picks, the routed
+- **overlaps shared and routed experts**: the moment the router picks, the routed
   experts' load is kicked off and the always-resident shared experts are computed
   while they stream in.
 
 **Compute.** int4 experts serve through an **integer int8×int4 dot**: the
 activation is quantized to int8 once per projection and multiplied against the
 int4 codes in the integer domain (AVX2/VNNI), with the zero-point folded out of
-the inner loop — far more work per cycle than fp32 FMAs. Prefill is **batched
+the inner loop, far more work per cycle than fp32 FMAs. Prefill is **batched
 expert-major**: the prompt is processed in chunks and each expert's weight rows
 are read once and reused across every token in the chunk that routed to it (chunk
 size is hardware-driven; `AGA_PREFILL_CHUNK` overrides).
@@ -68,23 +70,23 @@ size is hardware-driven; `AGA_PREFILL_CHUNK` overrides).
 keeps the highest precision whose whole expert set still fits (**int8 → int4 →
 int2**, ~2/4/8× smaller than bf16), so the set stays resident and you become
 compute-bound instead of disk-bound. Codes are dequantized on the fly inside the
-math kernels — a cold expert is never expanded to full precision just to be
+math kernels: a cold expert is never expanded to full precision just to be
 multiplied once. Attention, norms and embeddings stay bf16. int8 is per-row;
 int4 uniform per-group; **int2** uses a non-uniform, per-expert **adaptive**
 codebook; **vq2** (experimental) vector-quantizes 4-weight tuples against a
 256-entry codebook to beat the scalar 2-bit floor. An optional **importance
 matrix** (`aga-run --imatrix-out` → `quantize.py --imatrix`) makes the low-bit
-fit activation-aware — quantize-time only, no runtime cost.
+fit activation-aware (quantize-time only, no runtime cost).
 
 **Mixed precision by popularity.** Because routing is skewed, `--mixed` keeps the
-*hot* experts (by measured usage) at int4 and the *cold* tail at int2 — ~int4
+*hot* experts (by measured usage) at int4 and the *cold* tail at int2: ~int4
 quality at ~int2 average size, so a model that only fits at int2 keeps int4
 quality where it matters. `agamemnon build mixed` calibrates usage + activation
 importance and writes the hot/cold checkpoint in one step, and `agamemnon chat
 fullspeed` then uses it automatically. This is the lever that best beats the RAM wall.
 
 **Lossless FSE compression.** int4 nibbles are near-white, so an order-0 rANS
-coder (`agamemnon build int4-fse`) shrinks the routed-expert bytes ~1.37× —
+coder (`agamemnon build int4-fse`) shrinks the routed-expert bytes ~1.37×,
 **~27% fewer bytes streamed off disk, bit-identical to plain int4** (verified).
 Experts decode into a bounded LRU slab on acquire; `agamemnon chat balanced` uses
 the `inkling-int4-fse` checkpoint automatically when present. Since the disk I/O
@@ -95,26 +97,26 @@ The practical upshot: the hot experts and the KV cache stay close to the compute
 the long tail stays on disk, and the machine only pays for the sparsity it uses.
 
 **Speculative decoding (batched verify, opt-in `AGA_SPEC=1`).** The engine can
-draft a short continuation from the context (most-recent n-gram match — no draft
+draft a short continuation from the context (most-recent n-gram match, no draft
 model) and **verify it in one expert-major batched pass**, so K+1 tokens share a
-single round of expert I/O. It's exact — a draft is accepted only when it equals
+single round of expert I/O. It's exact: a draft is accepted only when it equals
 the token the model itself would produce, so greedy output is bit-identical to
 plain decode and sampling is distribution-identical (verified). But each round
 runs a K+1-token forward with a per-position `lm_head`, and rejected drafts stream
 extra experts, so it only pays off when acceptance is high (repetitive/structured
-text) **and** decode is I/O-bound — on free-form prose or compute-bound decode
+text) **and** decode is I/O-bound. On free-form prose or compute-bound decode
 it's a net slowdown. Hence it's **off by default**; turn it on with `AGA_SPEC=1`
 (`AGA_SPEC_K` sets the draft length) and compare with `agamemnon evaluate`. An
 adaptive throttle still pauses drafting when acceptance drops.
 
 **Fewer active experts (`AGA_TOPK` / `AGA_TOPP`).** Inkling is trained top-6
-routed. Running fewer experts per token streams fewer of them from disk — the
+routed. Running fewer experts per token streams fewer of them from disk: the
 same I/O lever as quantizing, but along a different axis. `AGA_TOPK=3` runs the
 top-3 (≈20B active instead of ≈40B); `AGA_TOPP=0.9` is adaptive (keep the fewest
 top experts whose combined gate weight reaches 0.9). The combining softmax
 renormalizes over whatever is kept, so the gate stays valid. Notably, `int4` at
-top-3 streams the *same bytes/token* as `int2` at top-6 — full-precision weights
-on the experts that matter vs degraded weights on all of them — so it's a real
+top-3 streams the *same bytes/token* as `int2` at top-6 (full-precision weights
+on the experts that matter vs degraded weights on all of them), so it's a real
 alternative to aggressive quantization. Which wins is workload-dependent:
 **measure both with `agamemnon evaluate`** (it reports perplexity and tok/s). Set
 to the trained value or unset for no change.
@@ -123,24 +125,24 @@ to the trained value or unset for no change.
 the knob. Two ways to size the active parameters:
 
 - **By size (instant):** `agamemnon autotune --size 10` picks the experts/token
-  that give **~10B active params** — pure arithmetic from the architecture, no
+  that give **~10B active params**, by pure arithmetic from the architecture, no
   measurement. `agamemnon chat autotune --size 10` sizes then drops you into a
   chat with, effectively, an **Inkling ~10B** (add `--watch` to watch its brain).
 - **By throughput (measured):** `agamemnon autotune --target 5` measures decode on
   *your* box at full and half experts, fits the (I/O-bound) time ≈ a + b·(experts/token)
-  line, and keeps the **largest** expert count that still hits your target tok/s —
+  line, and keeps the **largest** expert count that still hits your target tok/s,
   losing the least precision (it drops only the lowest-gate-weight experts).
   `--d` runs it in the background (survives SSH/VPN drops).
 
 Either writes `.aga-tune`, which `chat`/`serve` apply automatically. It **never
 silently guts quality**: there's a fixed floor (attention + shared experts +
-embedding are always active), so if a target/size is below it — e.g. int4 far
-over RAM can't hit 5 tok/s even at 1 expert/token — it **says so** and points you
+embedding are always active), so if a target/size is below it (e.g. int4 far
+over RAM can't hit 5 tok/s even at 1 expert/token), it **says so** and points you
 to `build int4-fse` / a smaller quant (int2/mixed) instead. `setup.sh` does *not*
 run it (it can take minutes); it's a command you invoke when you want it.
 
 **What sets decode speed:** whether the active expert set fits in RAM. When it
-does (pick a quantization whose experts fit — that's what `--dtype auto` and the
+does (pick a quantization whose experts fit; that's what `--dtype auto` and the
 `fullspeed` profile aim for), decode is compute-bound and fast; when the set is
 larger than RAM, decode is bound by streaming the cold experts from disk no matter
 how fast the math is. Prefill scales with the batched expert-major path; a GPU
@@ -153,18 +155,18 @@ streaming over several tokens.
 **One command does everything.** Run `./setup.sh` after every clone or pull. It
 bootstraps (checks the toolchain, builds the engine, detects your hardware and
 recommends a profile, puts `agamemnon` on your PATH), then drops you into an
-**interactive menu** — chat, serve, build a checkpoint, add FSE, list what you
+**interactive menu**: chat, serve, build a checkpoint, add FSE, list what you
 have. Every menu action is a plain `agamemnon …` command, and the wizard prints
 each one as it runs it, so you learn the CLI by using it.
 
 ```bash
-git clone <your-fork-url> agamemnon && cd agamemnon
+git clone https://github.com/tictacguy/Agamemnon.git && cd Agamemnon
 ./setup.sh            # bootstrap, then the interactive menu (0 → 100)
 ./setup.sh --yes      # non-interactive: bootstrap, auto-quantize, print how-to-run
 ```
 
 `setup.sh` is **not** a step-chain wizard: it bootstraps, then prints a command
-cheat-sheet (every command + a one-line description) and gets out of your way —
+cheat-sheet (every command + a one-line description) and gets out of your way;
 you drive it from the CLI:
 
 ```bash
@@ -178,13 +180,13 @@ agamemnon build mixed          # hot int4 / cold int2, activation-aware
 agamemnon models               # list checkpoints (size + kind)
 ```
 
-### Benchmark it on your hardware — `agamemnon evaluate`
+### Benchmark it on your hardware: `agamemnon evaluate`
 
 `agamemnon evaluate [profile]` runs a self-contained suite and prints a scorecard,
 so you can see how Inkling performs on *your* box (and compare quantization
 levels):
 
-- **perplexity** on a fixed built-in passage — deterministic and comparable
+- **perplexity** on a fixed built-in passage, deterministic and comparable
   across quant tiers of the same model (lower = the quant kept more quality);
 - **prefill** and **decode** throughput (tok/s), with per-forward latency
   **p50/p90/p99**;
@@ -206,17 +208,17 @@ levels):
 ```
 (numbers illustrative). Lower `--max-tokens` on slow/I/O-bound hardware.
 
-### See inside the model — `agamemnon inspect`
+### See inside the model: `agamemnon inspect`
 
 `agamemnon inspect [profile]` routes a prompt through the model, records
 per-expert usage, and draws it in the terminal. By default it's **compact** (~30
 lines even for the full 66-layer model):
 
-- a **neural-network map** — the components (embedding, attention, MoE router,
+- a **neural-network map**: the components (embedding, attention, MoE router,
   routed/shared experts, output) as a themed flow, each part a different colour;
 - a one-line **per-layer activity** bar (one glyph per layer, so all 66 fit on a
   single line, coloured by routing concentration in the accent blue `#009fe3`);
-- the **hottest experts** graph — which experts actually did the work;
+- the **hottest experts** graph: which experts actually did the work;
 - a **summary** (coverage, hot-tail share).
 
 ```
@@ -239,7 +241,7 @@ re-renders a saved `--freq-out` dump without re-running. A high hot-tail share i
 the signal that `agamemnon build mixed` will pay off.
 
 **Live during chat:** `agamemnon chat --watch` redraws the full layers×experts
-routing heatmap after every turn — or type `/map` any time — coloured by **depth
+routing heatmap after every turn (or type `/map` any time), coloured by **depth
 region** (early = teal, middle = blue `#009fe3`, late = violet), so you watch the
 schema *evolve* as the conversation grows.
 
@@ -247,7 +249,7 @@ schema *evolve* as the conversation grows.
 `⠋` spinner shows until the first token; add `--verbose` (`-v`) to any command to
 see them (`--quiet`/`-q` forces them off; piping to a file keeps full logs).
 
-**There is no conversion step** — the engine reads Inkling's native
+**There is no conversion step**: the engine reads Inkling's native
 `config.json` + `*.safetensors` directly and streams the experts from disk. A
 missing quantized tier is also built on demand the first time a profile needs it.
 
@@ -263,11 +265,11 @@ each on its own port so you can run them side by side):
 | **`fullquality`** | bf16 | point at the bf16 checkpoint, no precision loss | maximum quality, slowest |
 
 ```bash
-# balanced (default) — int4 checkpoint (GPU-offloaded automatically on a CUDA build)
+# balanced (default): int4 checkpoint (GPU-offloaded automatically on a CUDA build)
 agamemnon serve balanced   --port 8080
-# fullspeed — int2 (built on demand); fits RAM, so it's resident and compute-bound
+# fullspeed: int2 (built on demand); fits RAM, so it's resident and compute-bound
 agamemnon serve fullspeed  --port 8081
-# fullquality — the original bf16 checkpoint
+# fullquality: the original bf16 checkpoint
 agamemnon serve fullquality --port 8082
 ```
 
@@ -303,13 +305,13 @@ curl http://localhost:8080/v1/chat/completions \
 ```
 
 Streaming (`"stream": true`), `/v1/completions` and `/v1/models` are all there.
-A profile is just a bundle of runtime knobs — explicit flags/env
+A profile is just a bundle of runtime knobs; explicit flags/env
 (`AGA_RAM_FRACT`, `AGA_GPU`, `--device`) always override it.
 
 ## Trying it without Inkling first
 
 You don't need the real weights to see the machine work. This generates a tiny
-random model in the same format and runs it end to end — loading, expert paging,
+random model in the same format and runs it end to end: loading, expert paging,
 routing, dequantization, generation, the HTTP API. The output is gibberish (the
 weights are random), but every code path runs:
 
@@ -340,7 +342,7 @@ back to the CPU for int2/vq2 or any error. Validate once against the CPU path
 
 Caveat on small cards: the offload speeds the experts that fit in VRAM. If the
 working set is far larger than VRAM (e.g. int4 on a 12 GB card), decode stays
-bound by streaming the cold experts — the GPU accelerates the hot set, it does
+bound by streaming the cold experts. The GPU accelerates the hot set, it does
 not make a too-large working set fit. The full device-resident CUDA *engine* is
 still being re-ported onto the native loader.
 
@@ -356,7 +358,7 @@ coherent. What's implemented and validated:
   length-dependent **log-scaling** (no RoPE);
 - **short convolutions** (`*_sconv`, kernel 4, internal residual) on K, V,
   attention output and MLP output; per-head **QK-norm**; **µP** logit scaling;
-- **fused expert weights read natively** — gate/up are **interleaved by row**
+- **fused expert weights read natively**: gate/up are **interleaved by row**
   (`2i`=gate, `2i+1`=up), the subtlety that was corrupting the output until fixed;
 - MoE router (sigmoid + selection bias, logsigmoid-softmax combine, shared
   experts), GQA with per-layer sliding-window/global attention, tiktoken tokenizer.
@@ -386,4 +388,4 @@ The full tensor-level decode is in
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
