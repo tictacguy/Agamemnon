@@ -194,7 +194,7 @@ def main():
     ap.add_argument("--tag", default="run")
     ap.add_argument("--out", required=True, help="JSON lines file to append to")
     ap.add_argument("--env", action="append", default=[], help="KEY=VALUE for the engine")
-    ap.add_argument("--numactl", default="", help='e.g. "--interleave=all"')
+    ap.add_argument("--numactl", default="", help='options for numactl; pass as --numactl="--interleave=all" (argparse rejects a separate value that starts with --)')
     ap.add_argument("--poll", type=float, default=0.5)
     ap.add_argument("--no-residency", action="store_true")
     ap.add_argument("extra", nargs="*", help="aga-run args instead of --evaluate (after --)")

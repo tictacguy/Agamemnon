@@ -32,10 +32,10 @@ for q in int4 int2; do
   # At most 64 threads: leave cores free for other services on a shared host.
   for t in 8 16 36 64; do
     run "$q-t$t" "$M/$q" --env AGA_THREADS=$t
-    run "$q-t$t-interleave" "$M/$q" --env AGA_THREADS=$t --numactl "--interleave=all"
+    run "$q-t$t-interleave" "$M/$q" --env AGA_THREADS=$t --numactl="--interleave=all"
   done
   # One NUMA node only (cores and memory of node 0).
-  run "$q-t18-node0" "$M/$q" --env AGA_THREADS=18 --numactl "--cpunodebind=0 --membind=0"
+  run "$q-t18-node0" "$M/$q" --env AGA_THREADS=18 --numactl="--cpunodebind=0 --membind=0"
   # fp32 activations instead of the int8 x int4 integer dot.
   run "$q-t36-noi8act" "$M/$q" --env AGA_THREADS=36 --env AGA_NO_I8ACT=1
 done
