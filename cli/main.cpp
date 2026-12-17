@@ -256,6 +256,73 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
 }
 
 // ---------------------------------------------------------------------------
+// score — teacher-forced scoring of a fixed text, for quality comparisons that
+// go beyond the 96-token perplexity of `evaluate`. Feeds the text in chunks
+// through the batched forward (expert-major, so each expert is read once per
+// chunk) and writes one JSON line per predicted position: the true next token,
+// its log-probability, and the top kTop log-probabilities. bench/score_compare.py
+// turns two such files into perplexity, KL(reference || candidate) and top-1
+// agreement. AGA_SCORE_CHUNK sets the chunk size (default 128).
+// ---------------------------------------------------------------------------
+static int score_text(InferenceEngine& engine, const Tokenizer& tok, const std::string& text_path,
+                      const std::string& out_path) {
+  constexpr int kTop = 16;
+  std::FILE* in = std::fopen(text_path.c_str(), "rb");
+  if (!in) { std::fprintf(stderr, "cannot read %s\n", text_path.c_str()); return 1; }
+  std::string text;
+  char buf[1 << 16];
+  for (size_t got; (got = std::fread(buf, 1, sizeof(buf), in)) > 0;) text.append(buf, got);
+  std::fclose(in);
+  std::FILE* out = std::fopen(out_path.c_str(), "w");
+  if (!out) { std::fprintf(stderr, "cannot write %s\n", out_path.c_str()); return 1; }
+
+  const std::vector<int> ids = tok.encode(text, /*add_bos=*/true);
+  const int N = (int)ids.size();
+  const int64_t V = engine.config().vocab_size;
+  int chunk = 128;
+  if (const char* c = std::getenv("AGA_SCORE_CHUNK")) chunk = std::max(1, std::atoi(c));
+  engine.reset(N + 1);
+  std::vector<float> logits;
+  double nll = 0.0;
+  int scored = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  for (int start = 0; start + 1 < N; start += chunk) {
+    // Positions start .. start+n-1 are fed; each predicts the following token.
+    const int n = std::min(chunk, N - 1 - start);
+    logits.resize((size_t)n * V);
+    engine.forward_batch_logits(ids.data() + start, n, logits.data());
+    for (int j = 0; j < n; ++j) {
+      const float* L = logits.data() + (size_t)j * V;
+      double mx = L[0];
+      for (int64_t v = 1; v < V; ++v) mx = std::max(mx, (double)L[v]);
+      double se = 0.0;
+      for (int64_t v = 0; v < V; ++v) se += std::exp((double)L[v] - mx);
+      const double lse = mx + std::log(se);
+      std::vector<int> top(kTop);
+      std::vector<int> order(V);
+      for (int64_t v = 0; v < V; ++v) order[v] = (int)v;
+      std::partial_sort(order.begin(), order.begin() + kTop, order.end(),
+                        [&](int a, int b) { return L[a] > L[b]; });
+      const int truth = ids[start + j + 1];
+      const double lp = (double)L[truth] - lse;
+      nll -= lp;
+      ++scored;
+      std::fprintf(out, "{\"i\":%d,\"t\":%d,\"lp\":%.6f,\"top\":[", start + j + 1, truth, lp);
+      for (int r = 0; r < kTop; ++r)
+        std::fprintf(out, "%s[%d,%.6f]", r ? "," : "", order[r], (double)L[order[r]] - lse);
+      std::fprintf(out, "]}\n");
+    }
+    std::fflush(out);
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[score] %d/%d tokens, ppl so far %.3f, %.2f tok/s\n", scored, N - 1,
+                 std::exp(nll / scored), scored / (secs > 0 ? secs : 1));
+  }
+  std::fclose(out);
+  std::printf("score: %d tokens, perplexity %.4f\n", scored, scored ? std::exp(nll / scored) : 0.0);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // evaluate — a self-contained benchmark suite users can run to see how Inkling
 // performs on THEIR hardware: quality (perplexity on a fixed passage, comparable
 // across quantization levels) + throughput (prefill/decode tok/s, per-token
@@ -662,7 +729,8 @@ static void usage() {
       "  --device D         cpu | cuda | auto (default auto)\n"
       "  --self-check       validate the CUDA backend against CPU, then exit\n"
       "  --stats            print expert-manager stats at the end\n"
-      "  --trace-out FILE   write a per-token routing trace (JSON lines, research)\n");
+      "  --trace-out FILE   write a per-token routing trace (JSON lines, research)\n"
+      "  --score FILE       teacher-force FILE and write per-token log-probs to --score-out\n");
 }
 
 static const char* arg(int argc, char** argv, int& i) {
@@ -671,7 +739,7 @@ static const char* arg(int argc, char** argv, int& i) {
 }
 
 int main(int argc, char** argv) {
-  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out, tune_out, trace_out;
+  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out, tune_out, trace_out, score_in, score_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
   bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false, do_tune = false, do_doctor = false;
@@ -706,6 +774,8 @@ int main(int argc, char** argv) {
     else if (a == "--freq-out") freq_out = arg(argc, argv, i);  // calibration: dump expert usage
     else if (a == "--imatrix-out") imatrix_out = arg(argc, argv, i);  // calibration: activation energy
     else if (a == "--trace-out") trace_out = arg(argc, argv, i);  // research: per-token routing trace
+    else if (a == "--score") score_in = arg(argc, argv, i);          // research: teacher-forced scoring
+    else if (a == "--score-out") score_out = arg(argc, argv, i);
     else if (a == "--stats") show_stats = true;
     else if (a == "-h" || a == "--help") { usage(); return 0; }
     else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); usage(); return 2; }
@@ -714,7 +784,8 @@ int main(int argc, char** argv) {
   if (self_check) return run_self_check(model_dir);
   if (!profile.empty()) apply_profile(profile, device);
   else profile = "balanced";
-  if (!chat && !do_eval && !do_tune && !do_doctor && prompt.empty() && token_ids.empty()) { usage(); return 2; }
+  if (!score_in.empty() && score_out.empty()) { std::fprintf(stderr, "--score needs --score-out\n"); return 2; }
+  if (!chat && !do_eval && !do_tune && !do_doctor && score_in.empty() && prompt.empty() && token_ids.empty()) { usage(); return 2; }
   if (chat && !max_tokens_set) opts.max_tokens = 512;  // longer replies by default in chat
   if (do_eval && !max_tokens_set) opts.max_tokens = 64;  // modest decode run for the benchmark
 
@@ -737,6 +808,7 @@ int main(int argc, char** argv) {
     if (do_doctor) return doctor(*engine, *tok, model_dir);
     if (do_tune) return autotune(*engine, *tok, tune_target, tune_size, tune_out);
     if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);
+    if (!score_in.empty()) return score_text(*engine, *tok, score_in, score_out);
     if (!imatrix_out.empty()) engine->enable_imatrix();  // calibrate activation energy
     if (chat) return chat_repl(*engine, *tok, opts, effort, profile, watch, quiet);
 
