@@ -755,7 +755,8 @@ void Model::pilot_prefetch(int64_t layer, const float* hidden) {
 // ---------------------------------------------------------------------------
 // Batched MoE (prefill): route every token, bucket by expert, then run each
 // expert once over all the batch tokens that picked it (weights reused across
-// the bucket). int4 experts only; the caller guarantees that.
+// the bucket). The caller only takes this path for int4 checkpoints; experts
+// that are not plain int4 (mixed int4/int2) fall back to per-token compute.
 // ---------------------------------------------------------------------------
 void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
                       float* const* out, int n) {
@@ -812,14 +813,36 @@ void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
   std::vector<int8_t> hq((size_t)n * inter);
   std::vector<int32_t> hgsum((size_t)n * ng_d);
 
+  // The int8 x int4 kernel decodes 4-bit codes and indexes the activation group
+  // sums with gs_g, so it is only valid for int4 weights grouped like the
+  // activations. Any other expert (the int2 cold tier of a mixed checkpoint, a
+  // different group size) runs token by token through the dtype-generic
+  // moe_experts, the same kernel the per-token forward uses.
+  auto groups = [](const WeightRef& w) { return w.group_size > 0 ? (int64_t)w.group_size : w.cols; };
+  auto batchable = [&](const ExpertHandle& h) {
+    return h.gate.dtype == DType::I4 && h.up.dtype == DType::I4 && h.down.dtype == DType::I4 &&
+           groups(h.gate) == gs_g && groups(h.up) == gs_g;
+  };
+  std::vector<float> tok_out(hidden);
+  auto run_bucket = [&](const ExpertHandle& h, const int* tok, const float* w, int nt) {
+    if (batchable(h)) {
+      expert_ffn_batch_i4(h.gate, h.up, h.down, xq.data(), gsum.data(), xscale.data(), ng_g, tok, w,
+                          nt, out, inter, hidden, h_buf.data(), hq.data(), hgsum.data(), hxs.data());
+      return;
+    }
+    for (int p = 0; p < nt; ++p) {
+      moe_experts(&h.gate, &h.up, &h.down, &w[p], 1, mn[tok[p]], tok_out.data(), inter, hidden,
+                  seq.expert_h_.data(), seq.expert_out_.data());
+      add_inplace(out[tok[p]], tok_out.data(), hidden);
+    }
+  };
+
   // Routed experts: each acquired + computed once over its bucket.
   for (int64_t e = 0; e < n_exp; ++e) {
     if (tok_of[e].empty()) continue;
     ExpertHandle h = experts_->acquire(layer, e);
     if (!h.valid()) throw std::runtime_error("expert acquire failed");
-    expert_ffn_batch_i4(h.gate, h.up, h.down, xq.data(), gsum.data(), xscale.data(), ng_g,
-                        tok_of[e].data(), w_of[e].data(), (int)tok_of[e].size(), out, inter, hidden,
-                        h_buf.data(), hq.data(), hgsum.data(), hxs.data());
+    run_bucket(h, tok_of[e].data(), w_of[e].data(), (int)tok_of[e].size());
   }
   // Shared experts: active for every token in the batch.
   std::string sw13n = layer_name(layer, "mlp.shared_experts.shared_w13_weight");
@@ -829,9 +852,7 @@ void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
     for (int64_t j = 0; j < n_shared; ++j) {
       ExpertHandle sh = slice_fused(st_, sw13n, sw2n, j, inter, hidden, /*interleaved=*/true);
       if (!sh.valid()) break;
-      expert_ffn_batch_i4(sh.gate, sh.up, sh.down, xq.data(), gsum.data(), xscale.data(), ng_g,
-                          alltok.data(), shared_w[j].data(), n, out, inter, hidden,
-                          h_buf.data(), hq.data(), hgsum.data(), hxs.data());
+      run_bucket(sh, alltok.data(), shared_w[j].data(), n);
     }
   }
 }
