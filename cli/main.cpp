@@ -661,7 +661,8 @@ static void usage() {
       "  --no-bos           do not prepend BOS token\n"
       "  --device D         cpu | cuda | auto (default auto)\n"
       "  --self-check       validate the CUDA backend against CPU, then exit\n"
-      "  --stats            print expert-manager stats at the end\n");
+      "  --stats            print expert-manager stats at the end\n"
+      "  --trace-out FILE   write a per-token routing trace (JSON lines, research)\n");
 }
 
 static const char* arg(int argc, char** argv, int& i) {
@@ -670,7 +671,7 @@ static const char* arg(int argc, char** argv, int& i) {
 }
 
 int main(int argc, char** argv) {
-  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out, tune_out;
+  std::string model_dir, prompt, device = "auto", token_ids, profile, effort = "0.7", freq_out, imatrix_out, tune_out, trace_out;
   GenerationOptions opts;
   opts.max_tokens = 128;
   bool show_stats = false, self_check = false, chat = false, max_tokens_set = false, do_eval = false, watch = false, do_tune = false, do_doctor = false;
@@ -704,6 +705,7 @@ int main(int argc, char** argv) {
     else if (a == "--self-check") self_check = true;
     else if (a == "--freq-out") freq_out = arg(argc, argv, i);  // calibration: dump expert usage
     else if (a == "--imatrix-out") imatrix_out = arg(argc, argv, i);  // calibration: activation energy
+    else if (a == "--trace-out") trace_out = arg(argc, argv, i);  // research: per-token routing trace
     else if (a == "--stats") show_stats = true;
     else if (a == "-h" || a == "--help") { usage(); return 0; }
     else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); usage(); return 2; }
@@ -728,6 +730,10 @@ int main(int argc, char** argv) {
     { Spinner sp("loading Inkling…", quiet && tty_err);
       engine = InferenceEngine::load(model_dir, device);
       tok = Tokenizer::load(model_dir, engine->config()); }
+    if (!trace_out.empty() && !engine->enable_route_trace(trace_out)) {
+      std::fprintf(stderr, "cannot write routing trace to %s (CPU backend only)\n", trace_out.c_str());
+      return 1;
+    }
     if (do_doctor) return doctor(*engine, *tok, model_dir);
     if (do_tune) return autotune(*engine, *tok, tune_target, tune_size, tune_out);
     if (do_eval) return evaluate(*engine, *tok, model_dir, opts.max_tokens);

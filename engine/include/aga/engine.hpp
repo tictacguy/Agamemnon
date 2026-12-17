@@ -74,6 +74,9 @@ class InferenceEngine {
   virtual void enable_imatrix() {}
   virtual void dump_imatrix(const std::string& /*path*/) {}
 
+  // Per-token routing trace for offline cache/prefetch analysis (research).
+  virtual bool enable_route_trace(const std::string& /*path*/) { return false; }
+
   // Loads a model and picks a backend. `device` is "cpu", "cuda", or "auto"
   // (CUDA if built with -DAGA_CUDA and a GPU is present, else CPU).
   static std::unique_ptr<InferenceEngine> load(const std::string& model_dir,

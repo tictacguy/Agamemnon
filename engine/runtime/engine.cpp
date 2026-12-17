@@ -54,6 +54,9 @@ class CpuEngine : public InferenceEngine {
   }
   void enable_imatrix() override { model_->enable_imatrix(); }
   void dump_imatrix(const std::string& path) override { model_->dump_imatrix(path); }
+  bool enable_route_trace(const std::string& path) override {
+    return model_->enable_route_trace(path);
+  }
 
  private:
   std::unique_ptr<Model> model_;

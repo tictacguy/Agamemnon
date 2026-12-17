@@ -456,6 +456,39 @@ void Model::dump_imatrix(const std::string& path) const {
   std::fclose(f);
 }
 
+bool Model::enable_route_trace(const std::string& path) {
+  trace_.reset(std::fopen(path.c_str(), "w"));
+  pilot_pred_.assign(cfg_.n_layers, {});
+  return trace_ != nullptr;
+}
+
+// One JSON line: position, layer, batched (prefill/verify) or single-token
+// decode, routed experts actually run (kr), the top kTrace experts by selection
+// score with their raw logits, the shared-expert logits, and the pilot's guess.
+void Model::trace_route(int64_t pos, int64_t layer, bool batched, const float* logits,
+                        const std::vector<float>& sel, int64_t kr) {
+  constexpr int64_t kTrace = 16;
+  const int64_t n_exp = cfg_.n_routed_experts, top = std::min(kTrace, n_exp);
+  std::vector<int64_t> idx(n_exp);
+  for (int64_t i = 0; i < n_exp; ++i) idx[i] = i;
+  std::partial_sort(idx.begin(), idx.begin() + top, idx.end(),
+                    [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
+  std::FILE* f = trace_.get();
+  std::fprintf(f, "{\"pos\":%lld,\"l\":%lld,\"b\":%d,\"kr\":%lld,\"top\":[",
+               (long long)pos, (long long)layer, batched ? 1 : 0, (long long)kr);
+  for (int64_t i = 0; i < top; ++i) std::fprintf(f, "%s%lld", i ? "," : "", (long long)idx[i]);
+  std::fprintf(f, "],\"lg\":[");
+  for (int64_t i = 0; i < top; ++i) std::fprintf(f, "%s%.5g", i ? "," : "", logits[idx[i]]);
+  std::fprintf(f, "],\"sh\":[");
+  for (int64_t j = 0; j < cfg_.n_shared_experts; ++j)
+    std::fprintf(f, "%s%.5g", j ? "," : "", logits[n_exp + j]);
+  std::fprintf(f, "],\"pilot\":[");
+  auto& pg = pilot_pred_[layer];
+  for (size_t i = 0; i < pg.size(); ++i) std::fprintf(f, "%s%d", i ? "," : "", pg[i]);
+  std::fprintf(f, "]}\n");
+  pg.clear();
+}
+
 // ---------------------------------------------------------------------------
 // MoE (sigmoid/softmax gate + selection bias + shared experts, fused-expert stream)
 // ---------------------------------------------------------------------------
@@ -491,6 +524,7 @@ void Model::moe_layer(SequenceState& seq, int64_t layer, const float* h_norm, fl
   // Optionally run fewer experts (AGA_TOPK / AGA_TOPP) — streams fewer per token.
   if (g_topk_on) idx.resize(effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }));
   const int64_t kr = (int64_t)idx.size();  // routed experts actually run this token
+  if (trace_) trace_route(seq.pos_, layer, /*batched=*/false, logits, sel, kr);
 
   // The moment the router picks, kick the async load of this token's routed
   // experts so their I/O overlaps the shared-expert compute below.
@@ -676,6 +710,7 @@ void Model::pilot_prefetch(int64_t layer, const float* hidden) {
   // Prefetch only what the router will actually run (respects AGA_TOPK/TOPP).
   const int64_t kr = g_topk_on ? effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }) : k;
   for (int64_t i = 0; i < kr; ++i) experts_->prefetch(layer, idx[i]);
+  if (trace_) pilot_pred_[layer].assign(idx.begin(), idx.begin() + kr);
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +760,8 @@ void Model::moe_batch(SequenceState& seq, int64_t layer, const float* const* mn,
     std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
                       [&](int64_t a, int64_t b) { return sel[a] > sel[b]; });
     const int64_t kr = g_topk_on ? effective_topk(k, [&](int64_t i) { return logits[idx[i]]; }) : k;
+    // The caller set seq.pos_ to the batch's last position while running attention.
+    if (trace_) trace_route(seq.pos_ - (n - 1) + t, layer, /*batched=*/true, logits.data(), sel, kr);
     const int64_t kt = kr + n_shared;
     std::vector<float> lp;
     lp.reserve(kt);
