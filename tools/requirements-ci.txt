@@ -1,0 +1,3 @@
+# Exact versions for CI (tiny model generation and quantization only).
+# Dependabot keeps them current.
+numpy==2.5.5
