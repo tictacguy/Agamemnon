@@ -106,8 +106,14 @@ class Model {
                           float* last_logits, float* all_logits);
   void pilot_prefetch(int64_t layer, const float* hidden);  // cross-layer expert lookahead
   void dense_ffn(int64_t layer, const float* h_norm, float* out);
+  struct Route {
+    std::vector<int64_t> idx;  // routed experts to run
+    std::vector<float> w;      // combining weights: idx.size() routed, then shared
+  };
+  Route route(const float* logits, const std::vector<float>& sel, float scale,
+              bool with_weights) const;
   void trace_route(int64_t pos, int64_t layer, bool batched, const float* logits,
-                   const std::vector<float>& sel, int64_t kr);
+                   const std::vector<float>& sel, const std::vector<int64_t>& run);
 
   WeightRef stw(const std::string& name) const;        // required tensor -> WeightRef
   WeightRef attn_w(int64_t layer, const char* which) const;  // q/k/v/o with name fallback

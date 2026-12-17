@@ -41,6 +41,11 @@ def load(path):
     return recs
 
 
+def ran(r):
+    """Experts that actually ran (traces before the `run` field: first kr of top)."""
+    return r["run"] if "run" in r else r["top"][: r["kr"]]
+
+
 def logsig(x):
     return -math.log1p(math.exp(-x)) if x >= 0 else x - math.log1p(math.exp(x))
 
@@ -63,7 +68,7 @@ def accesses(recs):
         batch.clear()
 
     for r in recs:
-        run = r["top"][: r["kr"]]
+        run = ran(r)
         if r["b"]:
             if last_b_pos is not None and r["pos"] != last_b_pos and r["pos"] != last_b_pos + 1:
                 flush()
@@ -174,7 +179,7 @@ def main():
     by_layer_prev = {}
     prev_hits = prev_tot = pilot_hits = pilot_tot = either_hits = 0
     for r in dec:
-        run = set(r["top"][: r["kr"]])
+        run = set(ran(r))
         prev = by_layer_prev.get(r["l"])
         pil = set(r["pilot"])
         if prev is not None:
@@ -194,7 +199,7 @@ def main():
     # --- verify cost: distinct experts over K+1 consecutive decode tokens
     per_layer = collections.defaultdict(list)
     for r in dec:
-        per_layer[r["l"]].append(set(r["top"][: r["kr"]]))
+        per_layer[r["l"]].append(set(ran(r)))
     verify = []
     for K in range(0, args.max_verify + 1):
         ratios = []

@@ -33,8 +33,8 @@ for m in bf16 int4; do
 import json, sys
 path, name = sys.argv[1], sys.argv[2]
 rows = [json.loads(l) for l in open(path)]
-need = {"pos", "l", "b", "kr", "top", "lg", "sh", "pilot"}
-bad = [r for r in rows if set(r) != need or len(r["top"]) != len(r["lg"]) or not 1 <= r["kr"] <= len(r["top"])]
+need = {"pos", "l", "b", "kr", "top", "lg", "sh", "run", "pilot"}
+bad = [r for r in rows if set(r) != need or len(r["top"]) != len(r["lg"]) or len(r["run"]) != r["kr"] or not set(r["run"]) <= set(r["top"])]
 assert rows, "empty trace"
 assert not bad, f"{len(bad)} malformed rows, e.g. {bad[0]}"
 paths = {r["b"] for r in rows}
