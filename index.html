@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agamemnon: run Inkling on a server you can afford</title>
+  <meta name="description" content="agamemnon is an open-source C++ inference engine that serves Inkling, a ~975B-parameter mixture-of-experts model, on one workstation by streaming experts from RAM and disk.">
+  <meta property="og:title" content="agamemnon">
+  <meta property="og:description" content="An inference engine that serves Inkling, a ~975B-parameter mixture-of-experts model, on a single workstation.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://tictacguy.github.io/Agamemnon/">
+  <meta property="og:image" content="https://tictacguy.github.io/Agamemnon/logo.png">
+  <meta name="theme-color" content="#0f1720">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href="./" aria-label="agamemnon home">
+        <img src="favicon.png" alt="" width="28" height="28">
+        <span>agamemnon</span>
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="#how">How it works</a></li>
+          <li><a href="#start">Get started</a></li>
+          <li><a href="#status">Status</a></li>
+          <li><a href="https://github.com/tictacguy/Agamemnon">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <p class="eyebrow">Open-source inference engine · MIT</p>
+          <h1>Run Inkling on a server you can actually afford.</h1>
+          <p class="lead">
+            agamemnon is an inference engine built for one model:
+            <a href="https://huggingface.co/thinkingmachines/Inkling">Inkling</a>,
+            a mixture-of-experts model with about 975 billion parameters and about
+            41 billion active per token. It serves Inkling with an OpenAI-compatible
+            API on a workstation-class machine, think one 12 GB GPU and a couple
+            hundred GB of RAM, instead of a rack of accelerators.
+          </p>
+          <div class="actions">
+            <a class="btn primary" href="#start">Get started</a>
+            <a class="btn" href="https://github.com/tictacguy/Agamemnon">View on GitHub</a>
+          </div>
+        </div>
+        <picture class="hero-art">
+          <source srcset="logo.webp" type="image/webp">
+          <img src="logo.png" alt="agamemnon logo: a low-poly Greek helmet with a blue crest" width="439" height="640">
+        </picture>
+      </div>
+    </section>
+
+    <section class="idea">
+      <div class="wrap narrow">
+        <h2>The idea</h2>
+        <p>
+          Inkling is sparse. For every token the router picks 6 of 256 experts per
+          layer and ignores the rest. So the engine is written around one
+          observation: <strong>you don't need the whole model in fast memory, you
+          need the experts this token actually uses.</strong> Everything else
+          follows from that.
+        </p>
+      </div>
+    </section>
+
+    <section id="how">
+      <div class="wrap">
+        <h2>How it holds a ~2 TB model on a small box</h2>
+        <div class="cards">
+          <article class="card">
+            <h3>Experts are memory-mapped</h3>
+            <p>Nothing is loaded up front. The operating system's page cache keeps recently used experts in RAM and lets cold ones fall back to disk, faulting them in only when the router asks for them.</p>
+          </article>
+          <article class="card">
+            <h3>A working set that remembers</h3>
+            <p>An LFRU (frequency plus recency) cache is sized to a fraction of your RAM. After each prompt the most used experts are pinned, so a burst of cold reads can't evict what the conversation keeps reusing.</p>
+          </article>
+          <article class="card">
+            <h3>Prefetch and overlap</h3>
+            <p>A background <code>pread</code> pool warms the experts the next step is likely to need. As soon as the router picks, routed experts start loading while the always-resident shared experts are computed.</p>
+          </article>
+          <article class="card">
+            <h3>Integer math on int4</h3>
+            <p>int4 experts run through an int8&times;int4 dot product (AVX2/VNNI). Prefill is batched expert-major: each expert's weights are read once and reused by every token in the chunk that routed to it.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="alt">
+      <div class="wrap">
+        <h2>Quantization that follows your hardware</h2>
+        <p class="section-lead">Only the experts stream, so only the experts are quantized. Attention, norms and embeddings stay bf16, and codes are dequantized on the fly inside the kernels.</p>
+        <ul class="features">
+          <li><strong>Picks the width from your RAM.</strong> <code>tools/quantize.py</code> keeps the highest precision whose whole expert set still fits: int8, then int4, then int2.</li>
+          <li><strong>Mixed precision by popularity.</strong> <code>agamemnon build mixed</code> keeps the hot experts at int4 and the cold tail at int2, so quality stays where routing actually goes.</li>
+          <li><strong>Lossless FSE compression.</strong> <code>agamemnon build int4-fse</code> applies an order-0 rANS coder to int4 experts: about 27% fewer bytes read from disk, bit-identical to plain int4.</li>
+          <li><strong>Activation-aware fitting.</strong> An optional importance matrix makes the low-bit fit aware of real activations, at quantize time only.</li>
+          <li><strong>Fewer active experts, if you want.</strong> <code>AGA_TOPK</code> and <code>AGA_TOPP</code> run fewer experts per token, and <code>agamemnon autotune</code> picks the count for a target size or a target speed on your machine.</li>
+          <li><strong>Speculative decoding, opt-in.</strong> <code>AGA_SPEC=1</code> drafts from the context and verifies in one batched pass. It's exact, and off by default because it only pays off on repetitive text with I/O-bound decode.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="start">
+      <div class="wrap">
+        <h2>Get started</h2>
+        <p class="section-lead">One script builds the engine, detects your hardware, recommends a profile and puts <code>agamemnon</code> on your PATH. Run it after every clone or pull.</p>
+        <pre class="code" tabindex="0"><code>git clone https://github.com/tictacguy/Agamemnon.git
+cd Agamemnon
+./setup.sh            # bootstrap, then the command cheat-sheet
+./setup.sh --yes      # non-interactive: bootstrap and auto-quantize</code></pre>
+        <p>From there you drive it from the CLI:</p>
+        <pre class="code" tabindex="0"><code>agamemnon chat balanced        # chat in the terminal
+agamemnon serve balanced --port 8080
+agamemnon evaluate balanced    # perplexity and tok/s on your hardware
+agamemnon inspect balanced     # see which experts do the work
+agamemnon build int4-fse       # lossless rANS on top of int4
+agamemnon models               # list checkpoints</code></pre>
+
+        <h3>Pick a profile</h3>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Serving profiles">
+          <table>
+            <thead>
+              <tr><th scope="col">Profile</th><th scope="col">Weights</th><th scope="col">When to use it</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row"><code>fullspeed</code></th><td>int2 or mixed</td><td>The whole expert set fits in RAM, for the most tokens per second.</td></tr>
+              <tr><th scope="row"><code>balanced</code> (default)</th><td>int4, FSE when available</td><td>Best speed at int4 quality, with GPU offload on a CUDA build.</td></tr>
+              <tr><th scope="row"><code>fullquality</code></th><td>bf16</td><td>The original checkpoint, no precision loss, slowest.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Talk to it like OpenAI</h3>
+        <p>Any OpenAI client works unchanged. Streaming, <code>/v1/completions</code> and <code>/v1/models</code> are supported.</p>
+        <pre class="code" tabindex="0"><code>curl http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"inkling","messages":[{"role":"user","content":"Hello"}]}'</code></pre>
+
+        <h3>Try it without the real weights</h3>
+        <p>A tiny random model in the same format runs every code path end to end: loading, expert paging, routing, dequantization, generation and the HTTP API. The output is gibberish, by design.</p>
+        <pre class="code" tabindex="0"><code>cmake -S . -B build -DCMAKE_BUILD_TYPE=Release &amp;&amp; cmake --build build -j
+python3 -m venv .venv &amp;&amp; source .venv/bin/activate &amp;&amp; pip install numpy
+python3 tools/make_tiny_model.py --out models/tiny
+./build/aga-run --model models/tiny --prompt "hello" --max-tokens 32 --stats</code></pre>
+      </div>
+    </section>
+
+    <section id="status" class="alt">
+      <div class="wrap two-col">
+        <div>
+          <h2>Where it stands</h2>
+          <p>Inkling ships no modeling code, so its unusual pieces were reconstructed from the config and tensor names, then checked layer by layer against <code>InklingForConditionalGeneration</code> in <code>transformers</code>. Layer 0 and 1 activations match bit for bit and generation is coherent.</p>
+          <p>Verified so far: relative positional attention with log-scaling, short convolutions, per-head QK-norm, &micro;P logit scaling, natively read fused expert weights, the MoE router with shared experts, sliding-window and global attention, and the tiktoken tokenizer.</p>
+        </div>
+        <div>
+          <h3>Not served yet</h3>
+          <ul class="plain">
+            <li>The vision and audio towers (text comes first)</li>
+            <li>The MTP head</li>
+            <li>The device-resident CUDA engine. Today a GPU accelerates the int4 experts that fit in VRAM through the MoE offload path.</li>
+          </ul>
+          <h3>Read more</h3>
+          <ul class="plain links">
+            <li><a href="https://github.com/tictacguy/Agamemnon/blob/main/docs/ARCHITECTURE.md">Architecture</a></li>
+            <li><a href="https://github.com/tictacguy/Agamemnon/blob/main/docs/MODEL_FORMAT.md">Model format</a></li>
+            <li><a href="https://github.com/tictacguy/Agamemnon/blob/main/INKLING.md">Inkling, decoded</a></li>
+            <li><a href="https://github.com/tictacguy/Agamemnon/blob/main/docs/ROADMAP.md">Roadmap</a></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap bar">
+      <p>agamemnon is released under the <a href="https://github.com/tictacguy/Agamemnon/blob/main/LICENSE">MIT License</a>.</p>
+      <p><a href="https://github.com/tictacguy/Agamemnon">Source on GitHub</a></p>
+    </div>
+  </footer>
+</body>
+</html>
