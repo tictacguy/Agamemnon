@@ -9,6 +9,7 @@
 #include <functional>
 #include <queue>
 #include <tuple>
+#include <unordered_set>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -109,6 +110,7 @@ class BpeTokenizer : public Tokenizer {
           token_to_id_[content] = id;
           if (id >= static_cast<int>(id_to_token_.size())) id_to_token_.resize(id + 1);
           id_to_token_[id] = content;
+          if (t.get_bool("special", false)) special_ids_.insert(id);
         }
       }
     }
@@ -141,6 +143,9 @@ class BpeTokenizer : public Tokenizer {
     if (id < 0 || id >= static_cast<int>(id_to_token_.size())) return "";
     // Reverse the byte-level unicode mapping back to raw bytes.
     return unmap_bytes(id_to_token_[id]);
+  }
+  bool is_special(int id) const override {
+    return id == bos_ || id == eos_ || special_ids_.count(id) > 0;
   }
 
   int vocab_size() const override { return vocab_size_; }
@@ -207,6 +212,7 @@ class BpeTokenizer : public Tokenizer {
   std::unordered_map<std::string, int> token_to_id_;
   std::vector<std::string> id_to_token_;
   std::unordered_map<std::string, int> merge_rank_;
+  std::unordered_set<int> special_ids_;  // added tokens flagged "special"
   int vocab_size_ = 0;
   int bos_ = -1, eos_ = -1;
 };
@@ -235,6 +241,7 @@ class BytesTokenizer : public Tokenizer {
     if (id >= 0 && id < 256) return std::string(1, static_cast<char>(id));
     return "";  // specials render as nothing
   }
+  bool is_special(int id) const override { return id < 0 || id >= 256; }
   int vocab_size() const override { return vocab_; }
   int bos_id() const override { return bos_; }
   int eos_id() const override { return eos_; }
@@ -327,6 +334,9 @@ class TiktokenTokenizer : public Tokenizer {
     if (id >= 0 && id < (int)id_to_bytes_.size()) return id_to_bytes_[id];
     return "";
   }
+  bool is_special(int id) const override {
+    return id == bos_ || id == eos_ || special_ids_.count(id) > 0;
+  }
 
   int vocab_size() const override { return vocab_size_; }
   int bos_id() const override { return bos_; }
@@ -346,6 +356,7 @@ class TiktokenTokenizer : public Tokenizer {
         int id = std::atoi(id_str.c_str());
         std::string content = tok.get_string("content", "");
         if (!content.empty()) { special_to_id_[content] = id; id_to_special_[id] = content; }
+        if (!content.empty() && tok.get_bool("special", true)) special_ids_.insert(id);
       }
     }
     for (const auto& kv : special_to_id_) special_lens_.push_back(kv.first.size());
@@ -451,6 +462,7 @@ class TiktokenTokenizer : public Tokenizer {
   std::vector<std::string> id_to_bytes_;
   std::unordered_map<std::string, int> special_to_id_;
   std::unordered_map<int, std::string> id_to_special_;
+  std::unordered_set<int> special_ids_;  // marked "special" in added_tokens_decoder
   std::vector<size_t> special_lens_;  // distinct special lengths, longest first
   int vocab_size_ = 0, bos_ = -1, eos_ = -1;
 };

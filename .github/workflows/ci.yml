@@ -38,6 +38,8 @@ jobs:
         run: cmake --build build -j 4
       - name: Smoke test (tiny models)
         run: tests/smoke.sh build python
+      - name: Special tokens test
+        run: tests/special_tokens.sh build python
       - name: Batched prefill test (tiny models)
         run: tests/prefill_batch.sh build python
 
@@ -63,6 +65,11 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
         run: tests/smoke.sh build python
+      - name: Special tokens test
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: tests/special_tokens.sh build python
       - name: Batched prefill test (tiny models)
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1

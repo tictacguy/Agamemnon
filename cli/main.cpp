@@ -221,7 +221,7 @@ static int chat_repl(InferenceEngine& engine, const Tokenizer& tok,
     for (int step = 0; step < opts.max_tokens; ++step) {
       int next = sampler.sample(logits.data(), cfg.vocab_size, history);
       if (is_stop(next)) break;
-      std::string piece = tok.decode_token(next);
+      std::string piece = tok.decode_text(next);
       if (first_tok) { think.done(); std::fprintf(stderr, "Inkling> "); std::fflush(stderr); first_tok = false; }
       std::fputs(piece.c_str(), stdout); std::fflush(stdout);
       reply += piece; history.push_back(next); ++gen;
