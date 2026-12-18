@@ -21,6 +21,17 @@ picks 6 of 256 experts per layer and ignores the rest. So the engine is written
 around a simple idea: **you don't need the whole model in fast memory, you need
 the experts that this token actually uses.** Everything here follows from that.
 
+## See it running
+
+A real chat session with Inkling on a CPU-only server (no GPU), using the mixed
+int4/int2 checkpoint. The experts stream from disk, which is why decode runs at
+about half a token per second on this machine:
+
+<p align="center"><img src="docs/images/chat-session.png" alt="agamemnon chat session: a question, Inkling's answer and the per-turn prefill, decode and expert I/O figures" width="860"></p>
+
+The map of the model and the live routing heatmap from the same server are in
+[See inside the model](#see-inside-the-model-agamemnon-inspect).
+
 ## What Inkling actually is
 
 The numbers the engine is built to serve (from the model's `config.json`):
@@ -221,18 +232,10 @@ lines even for the full 66-layer model):
 - the **hottest experts** graph: which experts actually did the work;
 - a **summary** (coverage, hot-tail share).
 
-```
- neural network — Inkling MoE
-  ● embedding   token → hidden  (200k → 6144)
-  ▼ 66 transformer blocks   (layers 0..0 dense, 1..65 MoE)
-  │  ● attention   sliding-window / global · QK-norm · RoPE
-  │  ● MoE router   picks top-6 of 256 experts + 2 shared
-  ● final norm → unembed → logits
-  per-layer routing concentration  (each glyph = one layer)
-  ▃▃▄▅▇▅▃▂▁… 
- hottest experts (who did the work)
-  L42 · e118  ████████████████  9123
-```
+<p align="center"><img src="docs/images/inspect-brain.png" alt="tools/viz.py output: network map, per-layer activity bar, hottest experts and routing summary for a 48-token generation" width="860"></p>
+
+The capture above comes from a 48-token generation with the mixed checkpoint
+(`aga-run --freq-out`, then `tools/viz.py`).
 
 Flags: `--heatmap` adds the full GitHub-style layers×experts grid (the big one),
 `--net` shows only the network map, `--layer L` zooms one layer as a bar chart,
@@ -244,6 +247,8 @@ the signal that `agamemnon build mixed` will pay off.
 routing heatmap after every turn (or type `/map` any time), coloured by **depth
 region** (early = teal, middle = blue `#009fe3`, late = violet), so you watch the
 schema *evolve* as the conversation grows.
+
+<p align="center"><img src="docs/images/chat-watch-routing.png" alt="routing heatmap after one chat turn: 64 MoE layers by 256 experts, coloured by depth region" width="700"></p>
 
 **Quiet by default.** On a terminal the INFO/resource-plan logs are hidden and a
 `⠋` spinner shows until the first token; add `--verbose` (`-v`) to any command to
@@ -288,10 +293,9 @@ tokens/sec after every answer:
 
 ```bash
 agamemnon chat balanced                    # positional profile; checkpoint auto-resolved
-# you> Spiegami la relatività in una frase
-# Inkling> …streamed reply…
-# --- 14 prompt tok in 0.4s (35 tok/s prefill) | 88 gen tok in 41s (2.1 tok/s) | total 41s ---
 ```
+
+A real session is shown in [See it running](#see-it-running).
 
 `/reset` clears the context, `/exit` quits. `agamemnon serve` / `agamemnon setup`
 are the other subcommands.
