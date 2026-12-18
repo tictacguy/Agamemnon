@@ -1,6 +1,8 @@
 #include "aga/expert_manager.hpp"
 
 #include <algorithm>
+#include <stdexcept>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -59,6 +61,7 @@ ExpertManager::ExpertManager(const SafeTensors* st, const ModelConfig& cfg, size
            total_experts ? 100.0 * std::min(capacity_, total_experts) / total_experts : 100.0,
            per / 1e6, dtype_to_string(wdt));
   load_hot_map();
+  validate();  // before the prefetch threads exist, so a throw leaves nothing running
 
   // Spin up the background prefetch pool (env AGA_PREFETCH_THREADS, default 8,
   // 0 disables). These threads pread-warm predicted experts so their I/O
@@ -156,6 +159,98 @@ void ExpertManager::load_hot_map() {
   AGA_INFO("mixed precision: hot=%s cold=%s (%zu hot experts across %zu layers)",
            dtype_to_string(hi_dtype_), dtype_to_string(base_dtype_),
            hot_idx_.size(), j["layers"].members().size());
+}
+
+std::string check_fused_experts(const SafeTensors& st, const std::string& w13n,
+                                const std::string& w2n, int64_t count, DType qt, int gs,
+                                int64_t inter, int64_t hidden, bool allow_fse) {
+  // Sizes are in bytes; config bounds (ModelConfig::validate) keep them in int64.
+  auto need = [&](const std::string& name, int64_t bytes, bool f32) -> std::string {
+    const SafeTensors::View* v = st.find(name);
+    if (!v) return "missing tensor " + name;
+    if (f32 && v->dtype != DType::F32) return name + " must be F32";
+    if (v->nbytes < bytes)
+      return name + " holds " + std::to_string(v->nbytes) + " bytes, needs " + std::to_string(bytes);
+    return "";
+  };
+  auto bits_bytes = [](int64_t elems, int bits) { return (elems * bits + 7) / 8; };
+  const int64_t e13 = 2 * inter * hidden, e2 = hidden * inter;  // elements per expert
+
+  if (qt == DType::Unknown) {  // native float experts, sliced with their own dtype
+    for (const std::string& n : {w13n, w2n}) {
+      const SafeTensors::View* v = st.find(n);
+      if (!v) return "missing tensor " + n;
+      if (v->dtype != DType::F32 && v->dtype != DType::F16 && v->dtype != DType::BF16 &&
+          v->dtype != DType::F8_E4M3)
+        return n + ": expert weights need a float dtype or a quantization manifest";
+    }
+    std::string e = need(w13n, bits_bytes(count * e13, dtype_bits(st.find(w13n)->dtype)), false);
+    if (e.empty()) e = need(w2n, bits_bytes(count * e2, dtype_bits(st.find(w2n)->dtype)), false);
+    return e;
+  }
+
+  const int bits = dtype_bits(qt);
+  if (bits == 0) return "unsupported expert dtype";
+  const bool grouped = qt == DType::I4 || qt == DType::NF4 || qt == DType::I2 || qt == DType::VQ2;
+  if (grouped && gs <= 0) return "group_size must be > 0 for " + std::string(dtype_to_string(qt));
+  const int64_t ng13 = grouped ? (hidden + gs - 1) / gs : 1;
+  const int64_t ng2 = grouped ? (inter + gs - 1) / gs : 1;
+
+  const bool fse = allow_fse && st.experts_fse() && st.has(w13n + ".fse");
+  for (const auto& [n, elems] : {std::pair<std::string, int64_t>{w13n, e13}, {w2n, e2}}) {
+    std::string e;
+    if (fse) {
+      // Per-expert rANS streams: offsets must be in order and inside the blob.
+      e = need(n + ".fse", 0, false);
+      if (e.empty()) e = need(n + ".fse_off", (count + 1) * 8, false);
+      if (!e.empty()) return e;
+      const SafeTensors::View* blob = st.find(n + ".fse");
+      const SafeTensors::View* offs = st.find(n + ".fse_off");
+      int64_t prev = 0;
+      for (int64_t i = 0; i <= count; ++i) {
+        int64_t o;
+        std::memcpy(&o, offs->data + i * 8, 8);
+        if (o < prev || o > blob->nbytes) return n + ".fse_off is not a valid offset table";
+        prev = o;
+      }
+    } else {
+      e = need(n, bits_bytes(count * elems, bits), false);
+    }
+    if (e.empty()) {
+      const int64_t rows = n == w13n ? 2 * inter : hidden;
+      const int64_t sc_bytes = count * rows * (n == w13n ? ng13 : ng2) * 4;
+      e = need(n + ".scale", sc_bytes, true);
+      if (e.empty() && st.has(n + ".zero")) e = need(n + ".zero", sc_bytes, true);
+      if (e.empty() && (qt == DType::I2 || qt == DType::VQ2))
+        e = need(n + ".codebook", count * (qt == DType::VQ2 ? 256 * 4 : 4) * 4, true);
+    }
+    if (!e.empty()) return e;
+  }
+  return "";
+}
+
+// Every (layer, expert) resolves to a tier tensor and an index in it; each tier
+// must hold as many experts as the highest index that maps into it.
+void ExpertManager::validate() const {
+  struct Tier { int64_t count = 0; DType qt = DType::Unknown; int gs = 0; };
+  for (int64_t l = 0; l < cfg_.n_layers; ++l) {
+    if (!cfg_.layer_is_moe(l)) continue;
+    std::map<std::string, Tier> tiers;
+    for (int64_t e = 0; e < cfg_.n_routed_experts; ++e) {
+      const char* suffix; int64_t idx; DType qt; int gs;
+      tier_of(l, e, suffix, idx, qt, gs);
+      Tier& t = tiers[suffix];
+      t.count = std::max(t.count, idx + 1);
+      t.qt = qt;
+      t.gs = gs;
+    }
+    for (const auto& [suffix, t] : tiers) {
+      const std::string err = check_fused_experts(*st_, w13_name(l) + suffix, w2_name(l) + suffix,
+                                                  t.count, t.qt, t.gs, inter_, hidden_, true);
+      if (!err.empty())
+        throw std::runtime_error("layer " + std::to_string(l) + " experts: " + err);
+    }
+  }
 }
 
 void ExpertManager::tier_of(int64_t layer, int64_t e, const char*& suffix, int64_t& idx,

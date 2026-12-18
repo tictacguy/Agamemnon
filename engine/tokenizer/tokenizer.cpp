@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <functional>
+#include <queue>
+#include <tuple>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -129,6 +133,9 @@ class BpeTokenizer : public Tokenizer {
     }
     return out;
   }
+  std::vector<int> encode_plain(const std::string& text) const override {
+    return encode(text, /*add_bos=*/false);  // added tokens are never matched in text here
+  }
 
   std::string decode_token(int id) const override {
     if (id < 0 || id >= static_cast<int>(id_to_token_.size())) return "";
@@ -221,6 +228,9 @@ class BytesTokenizer : public Tokenizer {
     for (unsigned char c : text) out.push_back(c);
     return out;
   }
+  std::vector<int> encode_plain(const std::string& text) const override {
+    return encode(text, /*add_bos=*/false);  // bytes only, no specials
+  }
   std::string decode_token(int id) const override {
     if (id >= 0 && id < 256) return std::string(1, static_cast<char>(id));
     return "";  // specials render as nothing
@@ -305,6 +315,11 @@ class TiktokenTokenizer : public Tokenizer {
     }
     return out;
   }
+  std::vector<int> encode_plain(const std::string& text) const override {
+    std::vector<int> out;
+    encode_ordinary(text, out);
+    return out;
+  }
 
   std::string decode_token(int id) const override {
     auto it = id_to_special_.find(id);
@@ -333,20 +348,56 @@ class TiktokenTokenizer : public Tokenizer {
         if (!content.empty()) { special_to_id_[content] = id; id_to_special_[id] = content; }
       }
     }
+    for (const auto& kv : special_to_id_) special_lens_.push_back(kv.first.size());
+    std::sort(special_lens_.rbegin(), special_lens_.rend());
+    special_lens_.erase(std::unique(special_lens_.begin(), special_lens_.end()), special_lens_.end());
   }
 
   bool match_special(const std::string& text, size_t pos, int& id, size_t& len) const {
-    // Specials look like "<|...|>"; only attempt a match at that marker.
+    // Specials look like "<|...|>"; only attempt a match at that marker. One
+    // hash lookup per distinct special length (longest first), not per special.
     if (text[pos] != '<') return false;
-    for (const auto& [s, sid] : special_to_id_) {
-      if (s.size() <= text.size() - pos && text.compare(pos, s.size(), s) == 0) {
-        id = sid; len = s.size(); return true;
-      }
+    for (size_t l : special_lens_) {
+      if (l > text.size() - pos) continue;
+      auto it = special_to_id_.find(text.substr(pos, l));
+      if (it != special_to_id_.end()) { id = it->second; len = l; return true; }
     }
     return false;
   }
 
+  // std::regex recursion grows with the match length and BPE work with the
+  // piece length, so long inputs are pretokenized in bounded chunks, cut only
+  // where no pretoken can span:
+  //  - where a whitespace run starts after a non-space byte (pretokens hold
+  //    whitespace only as a single leading space), or
+  //  - where a run of 2+ whitespace bytes ends (\s+ takes the whole run).
+  // Ordinary text therefore tokenizes exactly as in one pass. Only a stretch
+  // of more than kChunk bytes without such a point is cut at a UTF-8 boundary.
+  static constexpr size_t kChunk = 4096;
+  static bool is_space(char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }
+  static bool safe_cut(const std::string& t, size_t k) {
+    if (is_space(t[k])) return !is_space(t[k - 1]);
+    return k >= 2 && is_space(t[k - 1]) && is_space(t[k - 2]);
+  }
+
   void encode_ordinary(const std::string& text, std::vector<int>& out) const {
+    size_t i = 0;
+    while (i < text.size()) {
+      size_t n = text.size() - i;
+      if (n > kChunk) {
+        n = kChunk;
+        size_t cut = 0;
+        for (size_t k = i + n; k > i; --k)
+          if (safe_cut(text, k)) { cut = k; break; }
+        if (cut > i) n = cut - i;
+        else while (n > 1 && (static_cast<unsigned char>(text[i + n]) & 0xC0) == 0x80) --n;
+      }
+      encode_chunk(text.substr(i, n), out);
+      i += n;
+    }
+  }
+
+  void encode_chunk(const std::string& text, std::vector<int>& out) const {
     static const std::regex pat(
         R"('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\s[:alpha:][:digit:]]+|\s+)");
     auto begin = std::sregex_iterator(text.begin(), text.end(), pat);
@@ -356,24 +407,40 @@ class TiktokenTokenizer : public Tokenizer {
   }
 
   // Byte-level BPE by rank: repeatedly merge the adjacent pair with the lowest
-  // rank until no ranked merge remains; emit each part's rank.
+  // rank (leftmost on ties) until no ranked merge remains; emit each part's
+  // rank. Parts are byte ranges [i, next[i]) in a linked list, and candidate
+  // merges sit in a min-heap keyed by (rank, left start); entries made stale
+  // by an earlier merge are skipped. Same merges as the naive loop, O(n log n).
   void bpe(const std::string& piece, std::vector<int>& out) const {
     if (piece.empty()) return;
     auto whole = ranks_.find(piece);
     if (whole != ranks_.end()) { out.push_back(whole->second); return; }
-    std::vector<std::string> parts;
-    for (unsigned char c : piece) parts.emplace_back(1, static_cast<char>(c));
-    while (parts.size() > 1) {
-      int best = INT32_MAX; size_t bi = 0;
-      for (size_t i = 0; i + 1 < parts.size(); ++i) {
-        auto r = ranks_.find(parts[i] + parts[i + 1]);
-        if (r != ranks_.end() && r->second < best) { best = r->second; bi = i; }
-      }
-      if (best == INT32_MAX) break;
-      parts[bi] += parts[bi + 1];
-      parts.erase(parts.begin() + bi + 1);
+    const int n = static_cast<int>(piece.size());
+    std::vector<int> next(n), prev(n);
+    std::vector<char> alive(n, 1);
+    for (int i = 0; i < n; ++i) { next[i] = i + 1; prev[i] = i - 1; }
+    using Cand = std::tuple<int, int, int, int>;  // rank, left, right, end of right
+    std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> heap;
+    auto push = [&](int i) {
+      if (i < 0 || next[i] >= n) return;
+      const int j = next[i];
+      auto r = ranks_.find(piece.substr(i, next[j] - i));
+      if (r != ranks_.end()) heap.emplace(r->second, i, j, next[j]);
+    };
+    for (int i = 0; i + 1 < n; ++i) push(i);
+    while (!heap.empty()) {
+      const auto [rank, i, j, end] = heap.top();
+      heap.pop();
+      (void)rank;
+      if (!alive[i] || next[i] != j || !alive[j] || next[j] != end) continue;  // stale
+      alive[j] = 0;
+      next[i] = end;
+      if (end < n) prev[end] = i;
+      push(prev[i]);
+      push(i);
     }
-    for (const auto& p : parts) {
+    for (int i = 0; i < n; i = next[i]) {
+      const std::string p = piece.substr(i, next[i] - i);
       auto r = ranks_.find(p);
       if (r != ranks_.end()) out.push_back(r->second);
       else for (unsigned char c : p) { auto rb = ranks_.find(std::string(1, (char)c)); if (rb != ranks_.end()) out.push_back(rb->second); }
@@ -384,6 +451,7 @@ class TiktokenTokenizer : public Tokenizer {
   std::vector<std::string> id_to_bytes_;
   std::unordered_map<std::string, int> special_to_id_;
   std::unordered_map<int, std::string> id_to_special_;
+  std::vector<size_t> special_lens_;  // distinct special lengths, longest first
   int vocab_size_ = 0, bos_ = -1, eos_ = -1;
 };
 

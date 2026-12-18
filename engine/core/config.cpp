@@ -134,17 +134,31 @@ void ModelConfig::validate() const {
   auto require = [](bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("model config invalid: " + msg);
   };
-  require(hidden_size > 0, "hidden_size must be > 0");
-  require(n_layers > 0, "layers must be > 0");
-  require(n_heads > 0, "n_heads must be > 0");
-  require(vocab_size > 0, "vocab_size must be > 0");
-  require(head_dim > 0, "head_dim must be > 0");
-  require(n_heads % n_kv_heads == 0, "n_heads must be a multiple of n_kv_heads");
+  // config.json is untrusted input. The upper bounds are far above any real
+  // model and keep every size product the engine computes inside int64_t.
+  auto in = [](int64_t v, int64_t lo, int64_t hi) { return v >= lo && v <= hi; };
+  require(in(hidden_size, 1, 1 << 20), "hidden_size must be in [1, 2^20]");
+  require(in(n_layers, 1, 1 << 14), "layers must be in [1, 2^14]");
+  require(in(n_heads, 1, 1 << 14), "n_heads must be in [1, 2^14]");
+  require(in(vocab_size, 1, 1 << 24), "vocab_size must be in [1, 2^24]");
+  require(in(head_dim, 1, 1 << 14), "head_dim must be in [1, 2^14]");
+  require(in(max_seq_len, 1, 1 << 24), "max_seq_len must be in [1, 2^24]");
+  require(in(n_kv_heads, 1, n_heads) && n_heads % n_kv_heads == 0,
+          "n_kv_heads must divide n_heads");
+  require(n_kv_heads_sliding == 0 || (in(n_kv_heads_sliding, 1, n_heads) && n_heads % n_kv_heads_sliding == 0),
+          "n_kv_heads_sliding must divide n_heads");
+  require(in(sliding_window, 0, 1 << 24), "sliding_window must be in [0, 2^24]");
+  require(in(sconv_kernel, 0, 64), "sconv_kernel must be in [0, 64]");
+  require(in(d_rel, 0, 1 << 14), "d_rel must be in [0, 2^14]");
+  require(in(dense_intermediate, 0, 1 << 20), "intermediate_size must be in [0, 2^20]");
+  require(in(first_k_dense, 0, n_layers), "first_k_dense must be in [0, layers]");
+  for (int64_t id : local_layer_ids) require(in(id, 0, n_layers - 1), "local_layer_ids out of range");
   if (is_moe) {
-    require(n_routed_experts > 0, "MoE model needs experts > 0");
+    require(in(n_routed_experts, 1, 1 << 16), "MoE model needs experts in [1, 2^16]");
     require(n_active_experts > 0 && n_active_experts <= n_routed_experts,
             "active_experts must be in [1, experts]");
-    require(moe_intermediate > 0, "moe_intermediate must be > 0");
+    require(in(n_shared_experts, 0, 1 << 10), "shared_experts must be in [0, 2^10]");
+    require(in(moe_intermediate, 1, 1 << 20), "moe_intermediate must be in [1, 2^20]");
   }
 }
 

@@ -272,6 +272,85 @@ WeightRef Model::attn_w(int64_t layer, const char* which) const {
   return stw(layer_name(layer, ink_suf));
 }
 
+void Model::validate_weights() const {
+  const ModelConfig& cfg = cfg_;
+  const int64_t H = cfg.hidden_size, q_dim = cfg.n_heads * cfg.head_dim;
+  auto fail = [](const std::string& name, const std::string& why) {
+    throw std::runtime_error("tensor " + name + ": " + why);
+  };
+  // 2-D view as used by linear()/dequant_row(): rows = shape[0], cols = rest.
+  auto expect = [&](const std::string& name, int64_t rows, int64_t cols) {
+    const SafeTensors::View* v = st_.find(name);
+    if (!v) fail(name, "missing");
+    if (v->dtype != DType::F32 && v->dtype != DType::F16 && v->dtype != DType::BF16 &&
+        v->dtype != DType::F8_E4M3)
+      fail(name, "dense weights must be F32, F16, BF16 or F8_E4M3");
+    const WeightRef w = st_.weight(name);
+    if (w.rows != rows || w.cols != cols)
+      fail(name, "shape [" + std::to_string(w.rows) + ", " + std::to_string(w.cols) +
+                 "], expected [" + std::to_string(rows) + ", " + std::to_string(cols) + "]");
+  };
+  auto expect_vec = [&](const std::string& name, int64_t n) { expect(name, n, 1); };
+  auto expect_min = [&](const std::string& name, int64_t n) {
+    const SafeTensors::View* v = st_.find(name);
+    if (v && v->numel < n) fail(name, "needs at least " + std::to_string(n) + " values");
+  };
+
+  expect(embed_name_, cfg.vocab_size, H);
+  if (!tied_lm_head_) expect(lm_head_name_, cfg.vocab_size, H);
+  expect_vec(final_norm_name_, H);
+  if (st_.has(embed_norm_name_)) expect_vec(embed_norm_name_, H);
+
+  const bool sconv = cfg.use_sconv && cfg.sconv_kernel > 1;
+  for (int64_t l = 0; l < cfg.n_layers; ++l) {
+    const int64_t kv = cfg.kv_heads_for(l) * cfg.head_dim;
+    auto has = [&](const char* suffix) { return st_.has(layer_name(l, suffix)); };
+    auto name = [&](const char* std_suf, const char* ink_suf) {
+      return has(std_suf) ? layer_name(l, std_suf) : layer_name(l, ink_suf);
+    };
+    expect_vec(layer_name(l, "attn_norm.weight"), H);
+    expect_vec(layer_name(l, "mlp_norm.weight"), H);
+    expect(name("attn.q_proj.weight", "attn.wq_du.weight"), q_dim, H);
+    expect(name("attn.k_proj.weight", "attn.wk_dv.weight"), kv, H);
+    expect(name("attn.v_proj.weight", "attn.wv_dv.weight"), kv, H);
+    expect(name("attn.o_proj.weight", "attn.wo_ud.weight"), H, q_dim);
+    if (has("attn.q_norm.weight")) expect_vec(layer_name(l, "attn.q_norm.weight"), cfg.head_dim);
+    if (has("attn.k_norm.weight")) expect_vec(layer_name(l, "attn.k_norm.weight"), cfg.head_dim);
+    if (sconv) {
+      for (const char* s : {"attn.k_sconv.weight", "attn.v_sconv.weight"})
+        if (has(s)) expect(layer_name(l, s), kv, cfg.sconv_kernel);
+      for (const char* s : {"attn_sconv.weight", "mlp_sconv.weight"})
+        if (has(s)) expect(layer_name(l, s), H, cfg.sconv_kernel);
+    }
+    if (has("attn.wr_du.weight") && has("attn.rel_logits_proj.proj")) {
+      // rel_q_ holds n_heads * max(1, d_rel) values; the proj is [d_rel, span].
+      const int64_t d_rel = std::max<int64_t>(1, cfg.d_rel);
+      expect(layer_name(l, "attn.wr_du.weight"), cfg.n_heads * d_rel, H);
+      const WeightRef proj = st_.weight(layer_name(l, "attn.rel_logits_proj.proj"));
+      expect(layer_name(l, "attn.rel_logits_proj.proj"), d_rel, std::max<int64_t>(1, proj.cols));
+    }
+    if (cfg.layer_is_moe(l)) {
+      expect(layer_name(l, "mlp.gate.weight"), cfg.n_routed_experts + cfg.n_shared_experts, H);
+      expect_min(layer_name(l, "mlp.gate.global_scale"), 1);
+      const std::string sw13 = layer_name(l, "mlp.shared_experts.shared_w13_weight");
+      const std::string sw2 = layer_name(l, "mlp.shared_experts.shared_w2_weight");
+      if (cfg.n_shared_experts > 0 && st_.has(sw13) && st_.has(sw2)) {
+        const std::string err = check_fused_experts(
+            st_, sw13, sw2, cfg.n_shared_experts, st_.expert_quant_dtype(),
+            st_.expert_group_size(), cfg.moe_intermediate, H, /*allow_fse=*/false);
+        if (!err.empty()) throw std::runtime_error("layer " + std::to_string(l) + " shared experts: " + err);
+      }
+    } else {
+      const std::string w13 = layer_name(l, "mlp.w13_dn.weight");
+      const WeightRef g = st_.weight(w13);
+      if (!g.valid() || g.rows % 2 != 0) fail(w13, "missing or odd number of rows");
+      expect(w13, g.rows, H);
+      expect(layer_name(l, "mlp.w2_md.weight"), H, g.rows / 2);
+      expect_min(layer_name(l, "mlp.global_scale"), 1);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
@@ -297,6 +376,7 @@ std::unique_ptr<Model> Model::load(const std::string& model_dir) {
   if (!m->st_.has(m->embed_name_)) throw std::runtime_error("missing " + m->embed_name_);
   if (!m->st_.has(m->lm_head_name_)) { m->lm_head_name_ = m->embed_name_; m->tied_lm_head_ = true; }
 
+  m->validate_weights();
   m->experts_ = std::make_unique<ExpertManager>(&m->st_, cfg);
 
   // FSE experts live in decoded slabs (reused buffers) — pointers aren't stable,
@@ -569,6 +649,7 @@ void Model::forward(SequenceState& seq, int64_t token, float* logits) {
   const ModelConfig& cfg = cfg_;
   if (seq.pos_ >= seq.max_ctx_) throw std::runtime_error("exceeded max context");
 
+  if (token < 0 || token >= cfg.vocab_size) throw std::runtime_error("token id out of range");
   dequant_row(stw(embed_name_), token, seq.x_.data());
   const bool dump = g_dump && seq.pos_ == 0;
   if (dump) { std::fprintf(stderr, "[dump] token=%lld\n", (long long)token);
@@ -830,6 +911,7 @@ void Model::forward_batch_impl(SequenceState& seq, const int* tokens, int n,
     std::vector<float> w; const bool en = cfg.use_embed_norm && st_.has(embed_norm_name_);
     if (en) dequant_norm(stw(embed_norm_name_), w);
     for (int t = 0; t < n; ++t) {
+      if (tokens[t] < 0 || tokens[t] >= cfg_.vocab_size) throw std::runtime_error("token id out of range");
       dequant_row(stw(embed_name_), tokens[t], X[t].data());
       if (en) rmsnorm(X[t].data(), X[t].data(), w.data(), hidden, cfg.rms_norm_eps);
     }

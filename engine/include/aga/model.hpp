@@ -101,6 +101,9 @@ class Model {
 
   WeightRef stw(const std::string& name) const;        // required tensor -> WeightRef
   WeightRef attn_w(int64_t layer, const char* which) const;  // q/k/v/o with name fallback
+  // Load-time check that every tensor the forward reads has the shape the
+  // config implies (throws). The forward then trusts the shapes.
+  void validate_weights() const;
   std::string layer_name(int64_t layer, const char* suffix) const;
 
   ModelConfig cfg_;

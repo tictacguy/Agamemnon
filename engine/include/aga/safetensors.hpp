@@ -59,11 +59,6 @@ class SafeTensors {
   // Build a WeightRef for a 2-D tensor [rows, cols].
   WeightRef weight(const std::string& name) const;
 
-  // Build a WeightRef for expert `e` of a fused tensor whose leading dim is the
-  // expert index: shape [E, rows, cols] (or [E, rows*cols]). Points straight at
-  // that expert's slice — no copy.
-  WeightRef expert_slice(const std::string& name, int64_t e, int64_t rows, int64_t cols) const;
-
   // Residency hints for the mmap tier (best-effort).
   void prefetch(const std::string& name) const;  // MADV_WILLNEED over the tensor
   void evict(const std::string& name) const;      // MADV_DONTNEED over the tensor

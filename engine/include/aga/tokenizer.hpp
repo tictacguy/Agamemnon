@@ -19,7 +19,12 @@ class Tokenizer {
  public:
   virtual ~Tokenizer() = default;
 
+  // Encodes text; special-token strings in `text` (e.g. "<|end_message|>") map
+  // to their ids. Use for trusted template text only.
   virtual std::vector<int> encode(const std::string& text, bool add_bos) const = 0;
+  // Encodes untrusted text as ordinary text: special-token strings are NOT
+  // recognized, so user content cannot forge role or control markers.
+  virtual std::vector<int> encode_plain(const std::string& text) const = 0;
   virtual std::string decode_token(int id) const = 0;
   std::string decode(const std::vector<int>& ids) const {
     std::string out;

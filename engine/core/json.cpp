@@ -137,9 +137,22 @@ std::string Json::dump(int indent) const {
 // Parsing (recursive descent)
 // ----------------------------------------------------------------------------
 namespace {
+// Nesting limit: the parser is recursive, so untrusted input such as "[[[[..."
+// must not be able to exhaust the stack. Real configs nest a few levels.
+constexpr int kMaxDepth = 256;
+
 struct Parser {
   const char* p;
   const char* end;
+  int depth = 0;
+
+  struct Nest {
+    Parser& ps;
+    explicit Nest(Parser& q) : ps(q) {
+      if (++ps.depth > kMaxDepth) ps.fail("nesting too deep");
+    }
+    ~Nest() { --ps.depth; }
+  };
 
   [[noreturn]] void fail(const std::string& msg) {
     throw std::runtime_error("json parse error: " + msg);
@@ -250,6 +263,7 @@ struct Parser {
   }
 
   Json parse_array() {
+    Nest nest(*this);
     Json arr = Json::array();
     ++p;  // [
     skip_ws();
@@ -266,6 +280,7 @@ struct Parser {
   }
 
   Json parse_object() {
+    Nest nest(*this);
     Json obj = Json::object();
     ++p;  // {
     skip_ws();

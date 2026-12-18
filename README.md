@@ -308,6 +308,32 @@ Streaming (`"stream": true`), `/v1/completions` and `/v1/models` are all there.
 A profile is just a bundle of runtime knobs; explicit flags/env
 (`AGA_RAM_FRACT`, `AGA_GPU`, `--device`) always override it.
 
+### Exposing the server
+
+The server listens on `127.0.0.1` by default, so only the local machine can
+reach it. To serve other machines, choose the address and set a token:
+
+```bash
+export AGA_API_TOKEN=$(openssl rand -hex 32)   # clients send: Authorization: Bearer <token>
+agamemnon serve balanced --host 0.0.0.0 --port 8080
+```
+
+Without `AGA_API_TOKEN` on a non-local address the server prints a warning:
+anyone who can reach the port can use it. `/health` never needs the token.
+Other limits, all optional:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--max-tokens N` | 4096 | completion tokens per request (larger requests are clamped) |
+| `--max-context N` | 32768 | prompt + completion tokens per request (longer prompts get a 400) |
+| `--max-queue N` | 8 | requests waiting for the engine before new ones get a 503 |
+| `--cors-origin O` | none | let browser pages from origin `O` call the API (`*` for any) |
+
+Request bodies are limited to 4 MiB and must be `application/json`. A request
+must arrive within 30 seconds, and at most 64 connections are open at once.
+When the server listens on loopback it only answers requests addressed to
+`localhost` or `127.0.0.1`. That blocks DNS rebinding from web pages.
+
 ## Trying it without Inkling first
 
 You don't need the real weights to see the machine work. This generates a tiny

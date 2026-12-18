@@ -3,6 +3,7 @@
 #include <dirent.h>
 
 #include <algorithm>
+#include <map>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -70,42 +71,81 @@ bool SafeTensors::open_dir(const std::string& dir) {
   return true;
 }
 
-// Index tensors from an already-mapped shard (shards_[shard]).
+// Storage bits per element of a safetensors dtype string (0: not allowed).
+// Quantized payloads are stored as U8/I8 bytes with their byte count as shape.
+static int st_bits(const std::string& s) {
+  static const std::map<std::string, int> kBits = {
+      {"BOOL", 8}, {"U8", 8}, {"I8", 8}, {"F8_E4M3", 8}, {"F8E4M3", 8}, {"F8_E5M2", 8},
+      {"I16", 16}, {"U16", 16}, {"F16", 16}, {"BF16", 16},
+      {"I32", 32}, {"U32", 32}, {"F32", 32},
+      {"I64", 64}, {"U64", 64}, {"F64", 64},
+      {"I4", 4}, {"U4", 4}};
+  auto it = kBits.find(s);
+  return it == kBits.end() ? 0 : it->second;
+}
+
+// Index tensors from an already-mapped shard (shards_[shard]). The file is
+// untrusted: every offset, shape and size is checked here, so later code can
+// rely on View::nbytes being exactly what the shape and dtype describe and on
+// the data lying inside the mapping.
 bool SafeTensors::index_shard(int shard) {
   const MmapFile& map = *shards_[shard];
   const uint8_t* base = map.data();
-  const size_t fsz = map.size();
-  if (fsz < 8) { error_ = "shard too small"; return false; }
+  const uint64_t fsz = map.size();
+  const std::string file = map.path();
+  auto bad = [&](const std::string& why) {
+    error_ = file + ": " + why;
+    return false;
+  };
+  if (fsz < 8) return bad("file too small for a safetensors header");
   uint64_t hlen = 0;
   std::memcpy(&hlen, base, 8);
-  if (hlen > fsz - 8) { error_ = "bad safetensors header length"; return false; }
+  constexpr uint64_t kMaxHeader = 100ull << 20;  // the safetensors format limit
+  if (hlen > kMaxHeader || hlen > fsz - 8) return bad("bad safetensors header length");
   std::string header(reinterpret_cast<const char*>(base + 8), hlen);
   Json root;
   std::string jerr;
-  if (!Json::try_parse(header, root, jerr) || !root.is_object()) {
-    error_ = "safetensors header parse error: " + jerr;
-    return false;
-  }
-  const int64_t data_start = 8 + static_cast<int64_t>(hlen);
+  if (!Json::try_parse(header, root, jerr) || !root.is_object())
+    return bad("safetensors header parse error: " + jerr);
+  const uint64_t data_start = 8 + hlen;
+  const uint64_t data_len = fsz - data_start;
   for (const auto& [name, meta] : root.members()) {
     if (name == "__metadata__") continue;
+    const std::string where = "tensor '" + name + "': ";
+    if (!meta.is_object()) return bad(where + "entry is not an object");
     const Json& dt = meta["dtype"];
     const Json& off = meta["data_offsets"];
     const Json& shp = meta["shape"];
-    if (!dt.is_string() || !off.is_array() || off.size() < 2 || !shp.is_array()) continue;
-    int64_t a0 = off.items()[0].as_int();
-    int64_t b0 = off.items()[1].as_int();
-    if (a0 < 0 || b0 < a0 || data_start + b0 > static_cast<int64_t>(fsz)) {
-      error_ = "tensor '" + name + "' offsets out of bounds";
-      return false;
-    }
+    if (!dt.is_string() || !off.is_array() || off.size() != 2 || !shp.is_array())
+      return bad(where + "needs dtype, shape and two data_offsets");
+    const int bits = st_bits(dt.as_string());
+    if (bits == 0) return bad(where + "unsupported dtype " + dt.as_string());
+    const Json& j0 = off.items()[0];
+    const Json& j1 = off.items()[1];
+    if (j0.type() != Json::Type::Int || j1.type() != Json::Type::Int)
+      return bad(where + "data_offsets must be integers");
+    const int64_t a0 = j0.as_int(), b0 = j1.as_int();
+    if (a0 < 0 || b0 < a0 || static_cast<uint64_t>(b0) > data_len)
+      return bad(where + "offsets out of bounds");
     View v;
+    v.numel = 1;
+    for (const auto& dd : shp.items()) {
+      if (dd.type() != Json::Type::Int || dd.as_int() < 0) return bad(where + "bad shape");
+      const int64_t d = dd.as_int();
+      if (__builtin_mul_overflow(v.numel, d, &v.numel)) return bad(where + "shape overflows");
+      v.shape.push_back(d);
+    }
+    int64_t want_bits = 0;
+    if (__builtin_mul_overflow(v.numel, static_cast<int64_t>(bits), &want_bits))
+      return bad(where + "shape overflows");
+    if ((want_bits + 7) / 8 != b0 - a0)
+      return bad(where + "shape and dtype describe " + std::to_string((want_bits + 7) / 8) +
+                 " bytes but data_offsets span " + std::to_string(b0 - a0));
+    if (tensors_.count(name)) return bad(where + "defined twice");
     v.dtype = st_dtype(dt.as_string());
     v.nbytes = b0 - a0;
     v.data = base + data_start + a0;
     v.shard = shard;
-    v.numel = 1;
-    for (const auto& dd : shp.items()) { v.shape.push_back(dd.as_int()); v.numel *= dd.as_int(); }
     tensors_[name] = std::move(v);
   }
   return true;
@@ -125,21 +165,6 @@ WeightRef SafeTensors::weight(const std::string& name) const {
     w.rows = v->shape[0];
     w.cols = 1;
   }
-  return w;
-}
-
-WeightRef SafeTensors::expert_slice(const std::string& name, int64_t e,
-                                    int64_t rows, int64_t cols) const {
-  WeightRef w;
-  const View* v = find(name);
-  if (!v) return w;
-  const int bits = dtype_bits(v->dtype);
-  const int64_t per_expert_elems = rows * cols;
-  const int64_t byte_off = (per_expert_elems * e * bits) / 8;
-  w.data = v->data + byte_off;
-  w.dtype = v->dtype;
-  w.rows = rows;
-  w.cols = cols;
   return w;
 }
 

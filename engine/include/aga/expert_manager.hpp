@@ -47,6 +47,15 @@ struct ExpertManagerStats {
   uint64_t bytes_streamed = 0;  // expert bytes pread by the prefetch pool
 };
 
+// Checks, before any expert is sliced, that the fused tensors `w13n`
+// [count, 2*inter, hidden] and `w2n` [count, hidden, inter] hold `count`
+// experts in dtype `qt` (Unknown: the tensors' own float dtype), with the
+// .scale/.zero/.codebook siblings the slicer reads, or a consistent
+// .fse/.fse_off pair when `allow_fse`. Returns "" if valid, else the problem.
+std::string check_fused_experts(const SafeTensors& st, const std::string& w13n,
+                                const std::string& w2n, int64_t count, DType qt, int gs,
+                                int64_t inter, int64_t hidden, bool allow_fse);
+
 class ExpertManager {
  public:
   // `st` must outlive the manager. `max_resident` bounds how many expert slices
@@ -109,6 +118,7 @@ class ExpertManager {
   mutable uint32_t dclock_ = 0;
   void evict_if_needed_locked();
   void load_hot_map();
+  void validate() const;  // throws if any tier's tensors cannot hold its experts
 
   // Background prefetch pool: predicted experts are pread-warmed here so their
   // I/O overlaps the forward's compute instead of stalling the compute threads
