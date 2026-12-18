@@ -7,6 +7,7 @@ project(agamemnon LANGUAGES CXX)
 option(AGA_CUDA "Build the CUDA execution backend" OFF)
 option(AGA_NATIVE "Optimize for the build host CPU (-march=native)" ON)
 option(AGA_ASAN "Build with AddressSanitizer" OFF)
+option(AGA_UBSAN "Build with UndefinedBehaviorSanitizer (abort on the first report)" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,6 +62,13 @@ endif()
 if(AGA_ASAN)
   target_compile_options(aga PUBLIC -fsanitize=address -fno-omit-frame-pointer)
   target_link_options(aga PUBLIC -fsanitize=address)
+endif()
+if(AGA_UBSAN)
+  # -fno-sanitize=alignment: tensor data in our safetensors files is not aligned
+  # yet (tictacguy/Agamemnon#20); every other UB check aborts the run.
+  target_compile_options(aga PUBLIC -fsanitize=undefined -fno-sanitize=alignment
+                         -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(aga PUBLIC -fsanitize=undefined)
 endif()
 
 # ----------------------------------------------------------------------------
