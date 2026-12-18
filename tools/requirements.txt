@@ -6,6 +6,6 @@ rich-pixels>=3.0
 pillow>=10.0
 # Only required by convert_hf.py (reading HuggingFace safetensors checkpoints):
 torch>=2.1
-safetensors>=0.4
+safetensors>=0.8.0
 # Only required if setup.sh downloads a model from the Hub:
 huggingface_hub>=0.23
