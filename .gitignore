@@ -34,3 +34,6 @@ compile_commands.json
 # Environment files (keep only the example)
 .env*
 !.env.example
+
+# Raw benchmark output (may contain host paths); sanitized data goes in docs/research/
+bench/results/

@@ -6,6 +6,7 @@
 // bf16 on the fly. Per-request state (KV cache, position) lives in SequenceState.
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -86,6 +87,13 @@ class Model {
   void enable_imatrix();
   void dump_imatrix(const std::string& path) const;
 
+  // Routing trace (research, off by default): one JSON line per (token, MoE
+  // layer) with the top experts by selection score, their raw router logits,
+  // the shared-expert logits, how many routed experts actually ran and the
+  // pilot's guess for that layer. Read by bench/route_sim.py to replay cache
+  // and prefetch policies offline. Returns false if the file cannot be opened.
+  bool enable_route_trace(const std::string& path);
+
  private:
   Model() = default;
   void attention(SequenceState& seq, int64_t layer, const float* h_norm, float* out);
@@ -98,6 +106,14 @@ class Model {
                           float* last_logits, float* all_logits);
   void pilot_prefetch(int64_t layer, const float* hidden);  // cross-layer expert lookahead
   void dense_ffn(int64_t layer, const float* h_norm, float* out);
+  struct Route {
+    std::vector<int64_t> idx;  // routed experts to run
+    std::vector<float> w;      // combining weights: idx.size() routed, then shared
+  };
+  Route route(const float* logits, const std::vector<float>& sel, float scale,
+              bool with_weights) const;
+  void trace_route(int64_t pos, int64_t layer, bool batched, const float* logits,
+                   const std::vector<float>& sel, const std::vector<int64_t>& run);
 
   WeightRef stw(const std::string& name) const;        // required tensor -> WeightRef
   WeightRef attn_w(int64_t layer, const char* which) const;  // q/k/v/o with name fallback
@@ -116,6 +132,8 @@ class Model {
   bool prefetch_enabled_ = true;
   bool collect_imatrix_ = false;
   mutable std::vector<std::vector<double>> imatrix_;  // [layer][hidden] sum(x^2)
+  std::unique_ptr<std::FILE, int (*)(std::FILE*)> trace_{nullptr, &std::fclose};
+  std::vector<std::vector<int32_t>> pilot_pred_;  // [layer] latest pilot guess (trace only)
 };
 
 }  // namespace aga
