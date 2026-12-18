@@ -40,6 +40,10 @@ jobs:
         run: tests/smoke.sh build python
       - name: Batched prefill test (tiny models)
         run: tests/prefill_batch.sh build python
+      - name: Server limits test
+        run: tests/server_limits.sh build python
+      - name: Loader validation test
+        run: tests/loader_validation.sh build python
 
   sanitizers:
     name: ASan + UBSan (ubuntu, Debug)
@@ -68,3 +72,13 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
         run: tests/prefill_batch.sh build python
+      - name: Server limits test
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: tests/server_limits.sh build python
+      - name: Loader validation test
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: tests/loader_validation.sh build python
