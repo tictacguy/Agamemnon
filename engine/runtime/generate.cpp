@@ -131,7 +131,7 @@ GenerationResult generate(InferenceEngine& engine, const Tokenizer& tok,
   // Emit one token (decode text, stream, count, stop-checks). Returns false when
   // generation should end; records finish_reason.
   auto emit = [&](int id) -> bool {
-    std::string piece = tok.decode_token(id);
+    std::string piece = tok.decode_text(id);
     result.text += piece;
     result.completion_tokens++;
     history.push_back(id);

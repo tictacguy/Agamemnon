@@ -129,3 +129,7 @@ add_executable(aga-fse-pack cli/fse_pack.cpp)
 target_link_libraries(aga-fse-pack PRIVATE aga)
 
 install(TARGETS aga-run aga-serve aga-fse-pack RUNTIME DESTINATION bin)
+
+# Test helper for tests/special_tokens.sh (not installed).
+add_executable(decode_ids tests/decode_ids.cpp)
+target_link_libraries(decode_ids PRIVATE aga)

@@ -25,7 +25,13 @@ class Tokenizer {
   // Encodes untrusted text as ordinary text: special-token strings are NOT
   // recognized, so user content cannot forge role or control markers.
   virtual std::vector<int> encode_plain(const std::string& text) const = 0;
+  // Raw text of a token; special tokens come back as their marker string.
   virtual std::string decode_token(int id) const = 0;
+  // True for control tokens (role and channel markers, bos/eos): they are not
+  // part of the reply text.
+  virtual bool is_special(int id) const = 0;
+  // Text to show a user: like decode_token, but special tokens render as "".
+  std::string decode_text(int id) const { return is_special(id) ? std::string() : decode_token(id); }
   std::string decode(const std::vector<int>& ids) const {
     std::string out;
     for (int id : ids) out += decode_token(id);
