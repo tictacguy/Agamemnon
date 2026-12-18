@@ -8,4 +8,4 @@ pillow>=10.0
 torch>=2.1
 safetensors>=0.4
 # Only required if setup.sh downloads a model from the Hub:
-huggingface_hub>=0.23
+huggingface_hub>=2.7.0
